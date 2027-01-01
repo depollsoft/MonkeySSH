@@ -11,11 +11,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/notification_navigation.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
+import 'package:monkeyssh/domain/models/host_project.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
@@ -80,7 +82,7 @@ class _Sessions extends ActiveSessionsNotifier {
       state: SshConnectionState.connected,
       createdAt: DateTime(2026, 1, 1, 0, connectionId),
       config: session.config,
-      remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+      remoteMuxBackend: session.remoteMuxBackend,
       remoteMuxSessionName: session.remoteMuxSessionName,
     );
   }
@@ -117,13 +119,15 @@ SshSession _session(
 
 const _shell = TmuxWindow(index: 0, name: 'shell', isActive: true);
 
-TmuxWindow _nativeWindow(String bridgeId, String providerId) => TmuxWindow(
-  index: 1,
-  name: 'agent',
-  isActive: false,
-  nativeAcpBridgeId: bridgeId,
-  nativeAcpProviderId: providerId,
-);
+TmuxWindow _nativeWindow(String bridgeId, String providerId, {String? id}) =>
+    TmuxWindow(
+      index: 1,
+      id: id,
+      name: 'agent',
+      isActive: false,
+      nativeAcpBridgeId: bridgeId,
+      nativeAcpProviderId: providerId,
+    );
 
 Host _host(int id, String label) => Host(
   id: id,
@@ -146,6 +150,8 @@ Host _host(int id, String label) => Host(
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 MonkeyMuxAcpBridgeMetadata _bridge({required int pending}) =>
@@ -252,8 +258,11 @@ void registerWidgetHomeScreenAttentionTests() {
         routes: [
           GoRoute(
             path: '/',
-            builder: (context, state) =>
-                const HomeScreen(initialTab: HomeScreenTab.connections),
+            builder: (context, state) => HomeScreen(
+              initialTab: HomeScreenTab.connections,
+              navigationId: state.uri.queryParameters[homeNavigationQueryKey],
+              waitingNavigation: state.extra as WaitingNavigation?,
+            ),
           ),
           // Like the app's terminal route: not opaque, so Home keeps its
           // tickers underneath it.
@@ -285,7 +294,8 @@ void registerWidgetHomeScreenAttentionTests() {
       Size size = const Size(1200, 6000),
     }) async {
       for (final session in sessions) {
-        final workspace = session.remoteMuxSessionName ?? _workspace;
+        final workspace =
+            session.remoteMuxSessionName ?? session.project?.name ?? _workspace;
         when(
           () => monkeyMux.watchWindowChanges(
             session,
@@ -301,6 +311,14 @@ void registerWidgetHomeScreenAttentionTests() {
         });
         when(
           () => monkeyMux.listWindows(
+            session,
+            workspace,
+            extraFlags: any(named: 'extraFlags'),
+          ),
+        ).thenAnswer((_) async => windows[session.connectionId]!);
+        // A list that was scrolled away does not join an older request.
+        when(
+          () => monkeyMux.refreshWindows(
             session,
             workspace,
             extraFlags: any(named: 'extraFlags'),
@@ -659,6 +677,71 @@ void registerWidgetHomeScreenAttentionTests() {
       );
     }
 
+    for (final detached in [false, true]) {
+      testWidgets(
+        'a waiting question opens its restored project before shell attachment '
+        '(detached: $detached)',
+        (tester) async {
+          // A sibling on the same SSH login already has its terminal open.
+          final sibling = sessions[1];
+          sessions[2] = SshSession(
+            connectionId: 9,
+            hostId: sibling.hostId,
+            client: sibling.client,
+            config: sibling.config,
+            project: const HostProject(name: 'side', directory: '/side'),
+            projectBackend: RemoteMuxBackend.monkeyMux,
+            isAutoRestored: true,
+          );
+          windows[9] = [
+            _shell,
+            _nativeWindow('bridge-b', 'builtin:claude-code', id: '@42'),
+          ];
+          if (detached) hostBPending = 1;
+          final question = AcpPendingPermission(
+            requestKey: 'choice',
+            sessionId: 'session-1',
+            toolCallId: 'choose',
+            isInteraction: true,
+            options: const [],
+            requestedAt: DateTime(2026),
+          );
+          final chat = fakeAcpSession(
+            key: fakeAcpKey(
+              hostId: 2,
+              providerId: 'builtin:claude-code',
+              bridgeId: 'bridge-b',
+            ),
+            status: detached
+                ? AcpConnectionStatus.detached
+                : AcpConnectionStatus.ready,
+            pendingPermissions: [question],
+          );
+          manager.emit(AcpSessionManagerState(sessions: [chat]));
+          await pumpHome(tester);
+
+          await tester.tap(find.byType(WaitingOnYouRow));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          await tester.pumpWidget(const SizedBox.shrink());
+
+          expect(Uri.parse(opened.single).queryParameters, {
+            'connectionId': '9',
+            'tmuxSession': 'side',
+            'tmuxWindow': '1',
+            'tmuxWindowId': '@42',
+            'p': chat.key.providerId,
+            'b': chat.key.bridgeId,
+            's': chat.key.acpSessionId,
+          });
+          expect(
+            extras.single,
+            detached ? isNull : AcpRequestFocus.permission(question),
+          );
+        },
+      );
+    }
+
     AcpSessionState decisions(List<String> keys) => fakeAcpSession(
       key: fakeAcpKey(
         hostId: 2,
@@ -683,6 +766,112 @@ void registerWidgetHomeScreenAttentionTests() {
             requestedAt: key == 'r-new' ? DateTime(2027) : DateTime(2026),
           ),
       ],
+    );
+
+    testWidgets('a local Live Activity reveals the only live question once', (
+      tester,
+    ) async {
+      final question = AcpPendingPermission(
+        requestKey: 'choice',
+        sessionId: 'session-1',
+        toolCallId: 'choose',
+        isInteraction: true,
+        options: const [],
+        requestedAt: DateTime(2026),
+      );
+      final chat = decisions([]).copyWith(pendingPermissions: [question]);
+      manager.emit(AcpSessionManagerState(sessions: [chat]));
+      await pumpHome(tester);
+      await tester.tap(find.text('Hosts'));
+      await tester.pumpAndSettle();
+
+      router.go(
+        buildTmuxAlertHomeLocation(),
+        extra: WaitingNavigation.openSingle,
+      );
+      await tester.pumpAndSettle();
+      expect(Uri.parse(opened.single).queryParameters['connectionId'], '9');
+      expect(extras.single, AcpRequestFocus.permission(question));
+      router.pop();
+      await tester.pumpAndSettle();
+      expect(find.text('waiting on you').hitTestable(), findsOneWidget);
+      expect(opened, hasLength(1));
+    });
+
+    testWidgets(
+      'a newer Live Activity tap cancels an unfinished question lookup',
+      (tester) async {
+        final chat = decisions(['a']);
+        manager.emit(AcpSessionManagerState(sessions: [chat]));
+        await pumpHome(tester);
+        final gate = Completer<List<TmuxWindow>>();
+        when(() => monkeyMux.listWindows(sessions.last, 'side'))
+            .thenAnswer((_) => gate.future);
+        router.go(
+          buildTmuxAlertHomeLocation(),
+          extra: WaitingNavigation.openSingle,
+        );
+        await tester.pump();
+        await tester.pump();
+        final opening = find.byKey(const ValueKey('waiting-on-you-opening'));
+        expect(opening, findsOneWidget);
+        router.go(
+          buildTmuxAlertHomeLocation(),
+          extra: WaitingNavigation.showList,
+        );
+        await tester.pump();
+        await tester.pump();
+        gate.complete(windows[9]!);
+        await tester.pumpAndSettle();
+        expect(opened, isEmpty);
+        expect(opening, findsNothing);
+      },
+    );
+
+    testWidgets(
+      'a waiting Live Activity returns a scrolled list to the requests',
+      (tester) async {
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              decisions(['a', 'b']),
+            ],
+          ),
+        );
+        await pumpHome(tester, size: const Size(1170, 1650));
+        final heading = find.text('waiting on you').hitTestable();
+        expect(heading, findsOneWidget);
+        final scroll = Scrollable.of(tester.element(heading)).position;
+        scroll.jumpTo(scroll.maxScrollExtent);
+        await tester.pumpAndSettle();
+        expect(heading, findsNothing);
+        router.go(
+          buildTmuxAlertHomeLocation(),
+          extra: WaitingNavigation.openSingle,
+        );
+        await tester.pumpAndSettle();
+        expect(heading, findsOneWidget);
+        expect(opened, isEmpty);
+
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              decisions(['a']),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+        router.go(
+          buildTmuxAlertHomeLocation(),
+          extra: WaitingNavigation.showList,
+        );
+        await tester.pumpAndSettle();
+        expect(
+          opened,
+          isEmpty,
+          reason: 'An unmatched push must never open another request.',
+        );
+      },
     );
 
     testWidgets(
@@ -1128,6 +1317,35 @@ void registerWidgetHomeScreenAttentionTests() {
       },
     );
 
+    testWidgets(
+      'an unverified request stays in the queue until its project is found',
+      (tester) async {
+        final waiting = decisions(['r-a']);
+        manager.emit(AcpSessionManagerState(sessions: [waiting]));
+        await pumpHome(tester);
+        final owner = sessions.last;
+        when(() => monkeyMux.listWindows(owner, 'side'))
+            .thenThrow(TimeoutException('lookup'));
+
+        await tester.tap(find.byType(WaitingOnYouRow));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(opened, isEmpty);
+        expect(find.textContaining('find the project'), findsOneWidget);
+
+        when(() => monkeyMux.listWindows(owner, 'side'))
+            .thenAnswer((_) async => windows[9]!);
+        await tester.tap(find.byType(WaitingOnYouRow));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(Uri.parse(opened.single).queryParameters['connectionId'], '9');
+        expect(
+          extras.single,
+          AcpRequestFocus.permission(waiting.pendingPermissions.single),
+        );
+      },
+    );
+
     testWidgets('a replacement during workspace lookup cancels the tap', (
       tester,
     ) async {
@@ -1222,6 +1440,33 @@ void registerWidgetHomeScreenAttentionTests() {
         expect(find.text('no active sessions'), findsOneWidget);
         expect(find.byType(WaitingOnYouRow), findsNothing);
         expect(listCalls, 0);
+      },
+    );
+
+    testWidgets(
+      'a Live Activity reveals notices after the last connection closes',
+      (tester) async {
+        final offline = decisions(['a'])
+            .copyWith(status: AcpConnectionStatus.detached, attached: false);
+        manager.emit(AcpSessionManagerState(sessions: [offline]));
+        await pumpHome(
+          tester,
+          connections: const [],
+          size: const Size(1170, 990),
+        );
+        final notice = find.text('Beta · disconnected');
+        final scroll = Scrollable.of(tester.element(notice)).position;
+        expect(scroll.maxScrollExtent, greaterThan(0));
+        scroll.jumpTo(scroll.maxScrollExtent);
+        await tester.pump();
+        router.go(
+          buildTmuxAlertHomeLocation(),
+          extra: WaitingNavigation.showList,
+        );
+        await tester.pumpAndSettle();
+        expect(scroll.pixels, 0);
+        expect(notice.hitTestable(), findsOneWidget);
+        expect(opened, isEmpty);
       },
     );
 

@@ -35,6 +35,8 @@ Host _host({int? keyId, String? password = 'secret', DateTime? connected}) =>
       pushWhenClosed: true,
       agentHandoff: false,
       agentOrchestrator: false,
+      connectOnLaunch: false,
+      requirePostQuantum: false,
     );
 
 HostSetupChecklist _checklist({

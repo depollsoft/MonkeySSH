@@ -69,6 +69,8 @@ Host _host() => Host(
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 void main() {

@@ -319,6 +319,7 @@ final class AcpThreadHistory {
     this.hasEarlier = false,
     this.hasLater = false,
     this.waitsForConnection = false,
+    this.onAskAgain,
     this.opened,
   });
 
@@ -336,6 +337,9 @@ final class AcpThreadHistory {
 
   /// Whether what is missing can only be loaded once the chat is connected.
   final bool waitsForConnection;
+
+  /// Asks for what is missing again. Null while that happens by itself.
+  final VoidCallback? onAskAgain;
 
   /// The prompt that [onOpenPrompt] brought last. The thread goes there when
   /// the serial changes.
@@ -706,6 +710,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// reader scrolls or follows the live tail again.
   late bool _targetAtViewportTop =
       widget.initialTargetAtTop && !widget.followTail;
+
+  /// Whether [_fillUnderfilledTranscript] moved a row since the last build, so
+  /// that the layout there is does not fit the scroll offset any more.
+  bool _promotedRow = false;
   int _tailAnchorAttempts = 0;
   int _tailAnchorStableFrames = 0;
   double? _lastTailMaxExtent;
@@ -1131,13 +1139,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       }
     } else if (previousAnchor != null &&
         previousEntries != null &&
-        widget.history != null &&
         !widget.followTail &&
         !widget.entries.any((entry) => entry.id == previousAnchor!.entryId)) {
-      if (_anchorAtReader(previousEntries) case final anchor?) {
-        previousAnchor = anchor;
-        _startSliversOver();
-      }
+      previousAnchor =
+          _anchorAtReader(previousEntries) ??
+          _anchorNearReader(previousEntries);
+      _startSliversOver();
     }
 
     if (previousAnchor != null) {
@@ -1202,6 +1209,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   void _startSliversOver() {
     _sliverOf(_earlierSliverKey)?.startOver();
     _sliverOf(_forwardSliverKey)?.startOver();
+    // A jump on its way goes to where its target was before. Once stopped, it
+    // looks for the target again. Not in a build, as it tells its listeners.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_controller.hasClients || _userScroll.isUserScrolling) {
+        return;
+      }
+      final position = _controller.position;
+      if (position.isScrollingNotifier.value) position.jumpTo(position.pixels);
+    });
   }
 
   /// Puts the prompt that was opened at the top of the viewport.
@@ -1229,13 +1245,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   AcpThreadScrollAnchor? _anchorAtReader(List<AcpTimelineEntry> previous) {
     if (!_controller.hasClients || !_controller.position.hasPixels) return null;
     final position = _controller.position;
+    // Only a chat that loads its history in parts numbers its entries anew. In
+    // another, a prompt that was sent twice must not be taken for the other.
+    final ids = widget.history == null
+        ? {for (final entry in widget.entries) entry.id}
+        : null;
     for (final (row, box) in _rowsOnScreen()) {
-      final id = acpEntryIdAfterLoad(
-        previous,
-        widget.entries,
-        row.entry.id,
-        sameContent: true,
-      );
+      final id = ids == null
+          ? acpEntryIdAfterLoad(
+              previous,
+              widget.entries,
+              row.entry.id,
+              sameContent: true,
+            )
+          : ids.lookup(row.entry.id);
       if (id == null) continue;
       final viewport = RenderAbstractViewport.maybeOf(box);
       if (viewport == null) return null;
@@ -1248,6 +1271,22 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       );
     }
     return null;
+  }
+
+  /// Makes the entry that came next after those on screen the thread's anchor
+  /// when they are all gone, or the last one there is after a rewind.
+  AcpThreadScrollAnchor? _anchorNearReader(List<AcpTimelineEntry> previous) {
+    if (!_controller.hasClients || !_controller.position.hasPixels) return null;
+    final row = _rowsOnScreen().firstOrNull?.$1;
+    if (row == null) return null;
+    final ids = {for (final entry in widget.entries) entry.id};
+    final id = previous
+        .skip(row.entryIndex)
+        .map((entry) => entry.id)
+        .firstWhere(ids.contains, orElse: () => widget.entries.last.id);
+    final position = _controller.position;
+    position.correctBy(-position.pixels);
+    return AcpThreadScrollAnchor(entryId: id, childKey: '');
   }
 
   /// The rows on screen from the top down, as they were last laid out.
@@ -1817,12 +1856,19 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// What stands below the last entry.
   Widget? get _footer =>
       !widget.shrinkWrap && (widget.history?.hasLater ?? false)
-      ? _LoadingMessagesRow(
-          widget.history!.waitsForConnection
-              ? 'Later messages load once connected'
-              : 'Loading later messages',
-        )
+      ? _missingMessagesRow(widget.history!, 'later')
       : widget.footer;
+
+  Widget _missingMessagesRow(AcpThreadHistory history, String which) {
+    if (history.waitsForConnection) {
+      final start = which[0].toUpperCase() + which.substring(1);
+      return _LoadingMessagesRow('$start messages load once connected');
+    }
+    if (history.onAskAgain case final onAskAgain?) {
+      return _LoadMessagesButton('Load $which messages', onAskAgain);
+    }
+    return _LoadingMessagesRow('Loading $which messages');
+  }
 
   bool get _hasEarlierChildren =>
       _earlierChildren.isNotEmpty || _earlierNextEntryIndex > 0;
@@ -2540,9 +2586,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _rebuildForwardIndexes();
       _rebuildEarlierIndexes();
       _reportScrollAnchor();
+      _promotedRow = true;
     });
     if (needsOffsetCorrection) {
       position.correctPixels(position.pixels + promotedHeight!);
+      // The row reaches above the viewport, where nothing else would lay it
+      // out.
+      if (position.pixels > 0) _sliverOf(_forwardSliverKey)?.startOver();
     }
     _scheduleStickyUpdate();
     _scheduleTailAnchor(reset: true);
@@ -2935,6 +2985,19 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
   }
 
+  /// Where [row] is among the earlier rows, which are made up to it when it is
+  /// not among those there are any more.
+  int? _earlierChildIndexOf(AcpThreadChild row) {
+    final index = _earlierChildIndexByKey[row.keyValue];
+    if (index != null || _earlierNextEntryIndex == 0) return index;
+    final entryIndex = widget.entries.indexWhere(
+      (entry) => entry.id == row.entry.id,
+    );
+    if (entryIndex < 0) return null;
+    _materializeEarlierThroughEntry(entryIndex);
+    return _earlierChildIndexByKey[row.keyValue];
+  }
+
   /// Scrolls the first child of [entryIndex], or the child keyed [childKey]
   /// when given, to the viewport top, leaving [topInset] above it. Stops as
   /// soon as [isCurrent] reports that a newer scroll has superseded it.
@@ -3035,10 +3098,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     var arrivals = 0;
     for (var attempt = 0; attempt < 16; attempt++) {
       if (superseded()) return;
+      while (_promotedRow) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (superseded()) return;
+      }
       // Rows come and go meanwhile, and move between the slivers.
       final forwardIndex = _forwardChildIndexByKey[targetRow.keyValue];
-      final targetChildIndex =
-          forwardIndex ?? _earlierChildIndexByKey[targetRow.keyValue];
+      final targetChildIndex = forwardIndex ?? _earlierChildIndexOf(targetRow);
       if (targetChildIndex == null) return;
       final targetSliverKey = forwardIndex == null
           ? _earlierSliverKey
@@ -3076,9 +3142,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         _setTargetAtViewportTop(reveal <= position.maxScrollExtent + 0.5);
         // What the rows around it measure can move it a little on the way.
         if ((destination - position.pixels).abs() <= 0.5 || arrivals == 3) {
-          // An earlier jump can still be on its way from here.
-          if (position.isScrollingNotifier.value) {
-            position.jumpTo(position.pixels);
+          // An earlier jump can still be on its way from here, and the chat can
+          // have come to end before where this one got to.
+          if (arrivals == 3 || position.isScrollingNotifier.value) {
+            position.jumpTo(destination);
           }
           return;
         }
@@ -3087,7 +3154,9 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       } else {
         final sliver = _sliverOf(targetSliverKey);
         if (sliver == null) return;
-        final estimate = sliver.landOn(targetChildIndex) - topInset;
+        // Tall rows can keep the estimate off, on one side and the other.
+        final estimate =
+            sliver.landOn(targetChildIndex, always: attempt >= 3) - topInset;
         final distance = estimate - position.pixels;
         if (attempt < 3 && !_isFar(distance)) {
           final screens = distance.abs() / position.viewportDimension;
@@ -3740,6 +3809,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
 
   @override
   Widget build(BuildContext context) {
+    _promotedRow = false;
     _syncThreadChildren();
     final stickyIndex = _stickyPromptIndex;
     final stickyCandidate =
@@ -3759,11 +3829,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final startRow = earlierMessages != null
         ? _EarlierMessagesRow(earlierMessages)
         : history != null && history.hasEarlier
-        ? _LoadingMessagesRow(
-            history.waitsForConnection
-                ? 'Earlier messages load once connected'
-                : 'Loading earlier messages',
-          )
+        ? _missingMessagesRow(history, 'earlier')
         : null;
     final hasFooterRow =
         _footer != null &&
@@ -4016,6 +4082,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                     else if (hasRail &&
                         height >= kAcpThreadPromptNavigationMinHeight)
                       Positioned(
+                        // Keeps the keyboard focus when a prompt gets pinned.
+                        key: const ValueKey('acp-prompt-rail'),
                         // Clear of the pinned prompt.
                         top: _stickyPromptHeight,
                         right: railInMargin
@@ -4313,13 +4381,10 @@ class _EarlierMessagesRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (!earlier.loading) {
-      return Center(
-        child: TextButton.icon(
-          key: const ValueKey('acp-load-earlier-messages'),
-          onPressed: earlier.onLoad,
-          icon: const Icon(Icons.history, size: 18),
-          label: const Text('Load earlier messages'),
-        ),
+      return _LoadMessagesButton(
+        'Load earlier messages',
+        earlier.onLoad,
+        key: const ValueKey('acp-load-earlier-messages'),
       );
     }
     return Semantics(
@@ -4332,6 +4397,22 @@ class _EarlierMessagesRow extends StatelessWidget {
       ),
     );
   }
+}
+
+class _LoadMessagesButton extends StatelessWidget {
+  const _LoadMessagesButton(this.label, this.onLoad, {super.key});
+
+  final String label;
+  final VoidCallback? onLoad;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: TextButton.icon(
+      onPressed: onLoad,
+      icon: const Icon(Icons.history, size: 18),
+      label: Text(label),
+    ),
+  );
 }
 
 /// Says at an end of a thread that the conversation goes on there.

@@ -343,6 +343,8 @@ Host secret-alias
             pushWhenClosed: true,
             agentHandoff: false,
             agentOrchestrator: false,
+            connectOnLaunch: false,
+            requirePostQuantum: false,
           );
       final plan = _plan('''
 Host nouser

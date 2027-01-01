@@ -919,8 +919,8 @@ func TestPushHoldKeepsMuteAtArrival(t *testing.T) {
 			request.Push.MuteForMs = time.Second.Milliseconds()
 			h.control(t, request)
 			if queued {
-				h.server.notePushAlert("@2", pushAlertBell|pushAlertNotice)
-				h.server.notePushProgramStatus("@3", pushKindFinished)
+				h.server.notePushAlert("@2", pushAlertBell|pushAlertNotice, h.clock.Now())
+				h.server.notePushProgramStatus("@3", pushKindFinished, h.clock.Now())
 				h.clock.Advance(time.Second)
 				h.deliverQueued()
 			} else {

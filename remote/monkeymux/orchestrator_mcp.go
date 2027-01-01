@@ -43,6 +43,7 @@ const (
 	orchestratorMcpMaxLineBytes = 4 * 1024 * 1024
 	orchestratorMaxReadLines    = 1000
 	orchestratorDefaultLines    = 120
+	maxWorktreePathBytes        = 4096
 )
 
 var (
@@ -178,6 +179,261 @@ func (s *muxServer) renameWindow(windowID, rawName string) (windowSnapshot, erro
 		Windows: snapshots,
 	})
 	return updated, nil
+}
+
+func resolveWorktreePath(rawPath, fallbackCwd string, mustExist bool) (string, error) {
+	if strings.TrimSpace(rawPath) == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(rawPath, 0) {
+		return "", errors.New("worktree path contains NUL byte")
+	}
+	expanded, err := expandHomePath(rawPath)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(expanded) {
+		base := fallbackCwd
+		if base == "" {
+			base, _ = os.Getwd()
+		}
+		if base != "" {
+			expanded = filepath.Join(base, expanded)
+		}
+	}
+	cleaned := filepath.Clean(expanded)
+	if mustExist && !directoryExists(cleaned) {
+		return "", fmt.Errorf("working directory %q does not exist", cleaned)
+	}
+	return cleaned, nil
+}
+
+func (s *muxServer) setWindowWorktree(windowID, action, rawPath, sessionScope string) ([]string, windowSnapshot, string, uint64, uint64, error) {
+	if strings.ContainsRune(rawPath, 0) {
+		return nil, windowSnapshot{}, "", 0, 0, errors.New("worktree path contains NUL byte")
+	}
+	if len(rawPath) > maxWorktreePathBytes {
+		return nil, windowSnapshot{}, "", 0, 0, errors.New("worktree path is too long")
+	}
+	isBlankPath := strings.TrimSpace(rawPath) == ""
+	normalizedAction := strings.ToLower(strings.TrimSpace(action))
+	switch normalizedAction {
+	case "":
+		if isBlankPath {
+			normalizedAction = "clear"
+		} else {
+			normalizedAction = "add"
+		}
+	case "add", "replace", "remove", "clear":
+	default:
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("invalid worktree action %q", action)
+	}
+	if normalizedAction != "clear" && isBlankPath {
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("worktree path is required for action %q", normalizedAction)
+	}
+	sessionScope = strings.TrimSpace(sessionScope)
+
+	s.mu.Lock()
+	window := s.windowByIDLocked(windowID)
+	if window == nil || window.closed {
+		s.mu.Unlock()
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", windowID)
+	}
+	windowCwd := window.cwd
+	bridgeID := window.nativeAcpBridgeID
+	needNativeSessionID := bridgeID != "" && sessionScope == "" && strings.TrimSpace(window.nativeAcpSessionID) == ""
+	needTerminalSessionID := bridgeID == "" && strings.TrimSpace(window.agentSessionID) == ""
+	s.mu.Unlock()
+
+	resolvedPath := ""
+	if normalizedAction != "clear" {
+		var err error
+		resolvedPath, err = resolveWorktreePath(rawPath, windowCwd, normalizedAction != "remove")
+		if err != nil {
+			return nil, windowSnapshot{}, "", 0, 0, err
+		}
+	}
+
+	var scopedSessionID string
+	hasSessionScope := sessionScope != "" && bridgeID != ""
+	if hasSessionScope {
+		var err error
+		scopedSessionID, err = acpBridgeResolveSessionScope(context.Background(), bridgeID, sessionScope)
+		if err != nil {
+			return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("resolve ACP session scope: %w", err)
+		}
+	}
+
+	var discoveredNativeSessionID string
+	if needNativeSessionID {
+		if info, err := acpBridgeStatusForMetadata(bridgeID); err == nil {
+			discoveredNativeSessionID = strings.TrimSpace(info.SessionID)
+		}
+	} else if needTerminalSessionID {
+		s.refreshProcessMetadata(windowID)
+	}
+
+	s.mu.Lock()
+	window = s.windowByIDLocked(windowID)
+	if window == nil || window.closed {
+		s.mu.Unlock()
+		return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", windowID)
+	}
+	if hasSessionScope {
+		if window.nativeAcpBridgeID != bridgeID {
+			s.mu.Unlock()
+			return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q ACP bridge changed", windowID)
+		}
+		if scopedSessionID == "" {
+			if window.nativeAcpSessionID != "" {
+				s.mu.Unlock()
+				return nil, windowSnapshot{}, "", 0, 0, fmt.Errorf("ACP session scope is not bound to the displayed session")
+			}
+		} else if window.nativeAcpSessionID != "" && window.nativeAcpSessionID != scopedSessionID {
+			// Originating forked/parent session is not displayed on this
+			// bridge window: update only that session's persisted metadata
+			// (and any other live windows displaying that session).
+			scopedKey, hasScopedKey := makeSessionMetadataKey(window.nativeAcpProviderID, scopedSessionID)
+			updated := s.snapshotLocked(window)
+			serverID := s.serverIDLocked()
+			orderRevision := s.orderRevisionLocked()
+			stateRevision := s.stateRevisionLocked()
+			s.mu.Unlock()
+			if !hasScopedKey {
+				return nil, updated, serverID, orderRevision, stateRevision, nil
+			}
+			livePaths, rev, err := mutateSessionWorktrees(scopedKey, nil, normalizedAction, resolvedPath)
+			if err != nil {
+				return nil, windowSnapshot{}, "", 0, 0, err
+			}
+			_, _, _, _, _ = s.applySessionWorktrees(scopedKey, livePaths, rev, "")
+			return livePaths, updated, serverID, orderRevision, stateRevision, nil
+		} else if window.nativeAcpSessionID == "" {
+			window.setNativeAcpSessionIDLocked(scopedSessionID)
+		}
+	} else if discoveredNativeSessionID != "" && window.nativeAcpBridgeID == bridgeID && window.nativeAcpSessionID == "" {
+		window.setNativeAcpSessionIDLocked(discoveredNativeSessionID)
+	}
+
+	key, hasKey := window.windowSessionKeyLocked()
+	if hasKey && key.isPersistable() {
+		var seedPaths []string
+		if window.worktreeOwnerKey == (sessionMetadataKey{}) && len(window.worktreePaths) > 0 {
+			seedPaths = slices.Clone(window.worktreePaths)
+		}
+		s.mu.Unlock()
+
+		livePaths, rev, err := mutateSessionWorktrees(key, seedPaths, normalizedAction, resolvedPath)
+		if err != nil {
+			return nil, windowSnapshot{}, "", 0, 0, err
+		}
+		updated, serverID, orderRevision, stateRevision, refreshErr := s.applySessionWorktrees(key, livePaths, rev, windowID)
+		if refreshErr != nil {
+			return nil, windowSnapshot{}, "", 0, 0, refreshErr
+		}
+		return slices.Clone(livePaths), updated, serverID, orderRevision, stateRevision, nil
+	}
+
+	// Unbound or profile-scoped (Hermes/OpenClaw) window: update in memory.
+	if hasKey && window.worktreeOwnerKey != (sessionMetadataKey{}) && window.worktreeOwnerKey != key {
+		window.worktreePaths = nil
+	}
+	window.worktreePaths = applyWindowWorktreeChange(window.worktreePaths, normalizedAction, resolvedPath)
+	window.worktreeOwnerKey = key
+	window.worktreeRev = 0
+	reportedPaths := slices.Clone(window.worktreePaths)
+	updated := s.snapshotLocked(window)
+	snapshots := s.snapshotsLocked()
+	serverID := s.serverIDLocked()
+	orderRevision := s.orderRevisionLocked()
+	stateRevision := s.bumpStateRevisionLocked()
+	s.broadcastLocked(controlResponse{
+		Type:          "window_updated",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Window:        ptrWindowSnapshot(updated),
+	})
+	s.broadcastLocked(controlResponse{
+		Type:          "window_list",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Windows:       snapshots,
+	})
+	s.mu.Unlock()
+	return reportedPaths, updated, serverID, orderRevision, stateRevision, nil
+}
+
+// applySessionWorktrees updates every live window bound to key whose cached
+// revision is no newer than rev, broadcasting window_updated and window_list.
+func (s *muxServer) applySessionWorktrees(
+	key sessionMetadataKey,
+	livePaths []string,
+	rev uint64,
+	targetWindowID string,
+) (windowSnapshot, string, uint64, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return windowSnapshot{}, "", 0, 0, errServerClosed
+	}
+
+	var updatedSnapshots []windowSnapshot
+	for _, w := range s.windows {
+		if w.closed {
+			continue
+		}
+		wKey, ok := w.windowSessionKeyLocked()
+		if !ok || wKey != key {
+			continue
+		}
+		if w.worktreeOwnerKey == key && w.worktreeRev > rev {
+			continue
+		}
+		w.worktreePaths = slices.Clone(livePaths)
+		w.worktreeOwnerKey = key
+		w.worktreeRev = rev
+		w.lastBroadcast = time.Now()
+		updatedSnapshots = append(updatedSnapshots, s.snapshotLocked(w))
+	}
+
+	var targetSnap windowSnapshot
+	if targetWindowID != "" {
+		target := s.windowByIDLocked(targetWindowID)
+		if target == nil || target.closed {
+			return windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", targetWindowID)
+		}
+		targetSnap = s.snapshotLocked(target)
+	}
+	serverID := s.serverIDLocked()
+	orderRevision := s.orderRevisionLocked()
+	stateRevision := s.stateRevisionLocked()
+	if len(updatedSnapshots) > 0 {
+		stateRevision = s.bumpStateRevisionLocked()
+		snapshots := s.snapshotsLocked()
+		for i := range updatedSnapshots {
+			s.broadcastLocked(controlResponse{
+				Type:          "window_updated",
+				Session:       s.session,
+				ServerID:      serverID,
+				OrderRevision: orderRevision,
+				StateRevision: stateRevision,
+				Window:        ptrWindowSnapshot(updatedSnapshots[i]),
+			})
+		}
+		s.broadcastLocked(controlResponse{
+			Type:          "window_list",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Windows:       snapshots,
+		})
+	}
+	return targetSnap, serverID, orderRevision, stateRevision, nil
 }
 
 func (s *muxServer) readWindowContent(
@@ -648,19 +904,22 @@ func codexOrchestratorMcpConfig(command string, args []string) string {
 // withOpenCodeOrchestratorMcpEnv merges the MonkeyMux orchestrator MCP server
 // into OPENCODE_CONFIG_CONTENT (accepted by both OpenCode V1 and V2) while
 // preserving any existing user config and leaving an explicit user entry named
-// "monkeymux" untouched.
-func withOpenCodeOrchestratorMcpEnv(env []string, command string, args []string) ([]string, error) {
+// "monkeymux" untouched. The boolean reports whether we added our server.
+func withOpenCodeOrchestratorMcpEnv(env []string, command string, args []string) ([]string, bool, error) {
 	config := map[string]json.RawMessage{}
 	if existing, ok := envLookupValue(env, "OPENCODE_CONFIG_CONTENT"); ok && strings.TrimSpace(existing) != "" {
 		if err := json.Unmarshal(normalizeOpenCodeJSONC([]byte(existing)), &config); err != nil || config == nil {
-			return nil, fmt.Errorf("invalid OPENCODE_CONFIG_CONTENT")
+			return nil, false, fmt.Errorf("invalid OPENCODE_CONFIG_CONTENT")
 		}
 	}
 	mcpMap := map[string]json.RawMessage{}
 	if rawMcp, ok := config["mcp"]; ok && len(bytes.TrimSpace(rawMcp)) > 0 && string(bytes.TrimSpace(rawMcp)) != "null" {
 		if err := json.Unmarshal(rawMcp, &mcpMap); err != nil || mcpMap == nil {
-			return nil, fmt.Errorf("invalid OpenCode mcp config")
+			return nil, false, fmt.Errorf("invalid OpenCode mcp config")
 		}
+	}
+	if _, exists := mcpMap[orchestratorMcpServerName]; exists {
+		return env, false, nil
 	}
 	fullCommand := make([]string, 0, 1+len(args))
 	fullCommand = append(fullCommand, command)
@@ -671,34 +930,36 @@ func withOpenCodeOrchestratorMcpEnv(env []string, command string, args []string)
 		"enabled": true,
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// If the caller already used OpenCode V2's nested mcp.servers object, add
 	// into it; otherwise add directly under mcp (which V1 reads and V2
 	// automatically normalizes into mcp.servers).
 	if rawServers, hasServers := mcpMap["servers"]; hasServers {
 		serversMap := map[string]json.RawMessage{}
-		if err := json.Unmarshal(rawServers, &serversMap); err == nil && serversMap != nil {
-			if _, exists := serversMap[orchestratorMcpServerName]; !exists {
-				serversMap[orchestratorMcpServerName] = entry
-				mcpMap["servers"], err = json.Marshal(serversMap)
-				if err != nil {
-					return nil, err
-				}
-			}
+		if err := json.Unmarshal(rawServers, &serversMap); err != nil || serversMap == nil {
+			return env, false, nil
 		}
-	} else if _, exists := mcpMap[orchestratorMcpServerName]; !exists {
+		if _, exists := serversMap[orchestratorMcpServerName]; exists {
+			return env, false, nil
+		}
+		serversMap[orchestratorMcpServerName] = entry
+		mcpMap["servers"], err = json.Marshal(serversMap)
+		if err != nil {
+			return nil, false, err
+		}
+	} else {
 		mcpMap[orchestratorMcpServerName] = entry
 	}
 	config["mcp"], err = json.Marshal(mcpMap)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	encoded, err := json.Marshal(config)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return withAgentLaunchEnvironment(env, "OPENCODE_CONFIG_CONTENT", string(encoded)), nil
+	return withAgentLaunchEnvironment(env, "OPENCODE_CONFIG_CONTENT", string(encoded)), true, nil
 }
 
 func (ctx *agentLaunchContext) claudeOrchestratorMcpConfigPath() (string, bool, error) {
@@ -750,11 +1011,7 @@ func (ctx *agentLaunchContext) codexOrchestratorMcpArgs() ([]string, bool) {
 	return []string{"-c", codexOrchestratorMcpConfig(mcpCmd, mcpArgs)}, true
 }
 
-func (ctx *agentLaunchContext) cursorOrchestratorMcpPayload() (plugin string, payload []byte, hasMcp bool, err error) {
-	return ctx.cursorLaunchPluginPayload("")
-}
-
-func (ctx *agentLaunchContext) cursorLaunchPluginPayload(ruleContent string) (plugin string, payload []byte, hasMcp bool, err error) {
+func (ctx *agentLaunchContext) cursorLaunchPluginPayload(bundle customInstructionsBundle) (plugin string, payload []byte, ruleContent string, err error) {
 	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
 	if ok {
 		payload, err = json.Marshal(map[string]any{
@@ -766,15 +1023,16 @@ func (ctx *agentLaunchContext) cursorLaunchPluginPayload(ruleContent string) (pl
 			},
 		})
 		if err != nil {
-			return "", nil, false, err
+			return "", nil, "", err
 		}
-		hasMcp = true
+		bundle = bundle.withTerminalTaskStatus(ctx.env)
 	}
-	if !hasMcp && ruleContent == "" {
-		return "monkeymux-cursor-plugin", nil, false, nil
+	ruleContent = cursorCustomInstructionsRuleContent(bundle)
+	if payload == nil && ruleContent == "" {
+		return "monkeymux-cursor-plugin", nil, "", nil
 	}
 	h := sha256.New()
-	if hasMcp {
+	if payload != nil {
 		_, _ = h.Write(payload)
 	}
 	if ruleContent != "" {
@@ -782,7 +1040,7 @@ func (ctx *agentLaunchContext) cursorLaunchPluginPayload(ruleContent string) (pl
 		_, _ = h.Write([]byte(ruleContent))
 	}
 	digest := h.Sum(nil)
-	return fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8]), payload, hasMcp, nil
+	return fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8]), payload, ruleContent, nil
 }
 
 // prepareWindowsOrchestratorMcpLaunch injects portable launch options on
@@ -824,6 +1082,7 @@ func prepareWindowsAgentLaunch(
 		if hasMcp {
 			if p, ok, err := ctx.claudeOrchestratorMcpConfigPath(); err == nil && ok {
 				mcpPath = p
+				bundle = bundle.withTerminalTaskStatus(env)
 			}
 		}
 		instArgs := claudeCustomInstructionsArgsForOS(bundle, args, "windows")
@@ -861,6 +1120,7 @@ func prepareWindowsAgentLaunch(
 		if hasMcp {
 			if mcpArgs, ok, err := ctx.copilotOrchestratorMcpArgs(); err == nil && ok {
 				prefix = append(prefix, mcpArgs...)
+				bundle = bundle.withTerminalTaskStatus(env)
 			}
 		}
 		nextEnv := env
@@ -882,6 +1142,7 @@ func prepareWindowsAgentLaunch(
 		if hasMcp {
 			if mcpArgs, ok := ctx.codexOrchestratorMcpArgs(); ok {
 				prefix = append(prefix, mcpArgs...)
+				bundle = bundle.withTerminalTaskStatus(env)
 			}
 		}
 		if instArgs := codexCustomInstructionsArgsForOS(bundle, args, env, ctx.effectiveCwd(), "windows"); len(instArgs) > 0 {
@@ -895,7 +1156,8 @@ func prepareWindowsAgentLaunch(
 		nextEnv := env
 		changed := false
 		if mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand(); ok {
-			if merged, err := withOpenCodeOrchestratorMcpEnv(nextEnv, mcpCmd, mcpArgs); err == nil {
+			if merged, added, err := withOpenCodeOrchestratorMcpEnv(nextEnv, mcpCmd, mcpArgs); err == nil && added {
+				bundle = bundle.withTerminalTaskStatus(env)
 				nextEnv = merged
 				changed = true
 			}
@@ -917,15 +1179,14 @@ func prepareWindowsAgentLaunch(
 		if err != nil {
 			return args, env, false
 		}
-		ruleContent := cursorCustomInstructionsRuleContent(bundle)
-		plugin, mcpPayload, hasMcpPayload, err := ctx.cursorLaunchPluginPayload(ruleContent)
-		if err != nil || (!hasMcpPayload && ruleContent == "") {
+		plugin, mcpPayload, ruleContent, err := ctx.cursorLaunchPluginPayload(bundle)
+		if err != nil || (mcpPayload == nil && ruleContent == "") {
 			return args, env, false
 		}
 		if _, err := ctx.writeJSON(filepath.Join(plugin, ".cursor-plugin", "plugin.json"), map[string]string{"name": "monkeymux-identity", "version": "1.0.0"}); err != nil {
 			return args, env, false
 		}
-		if hasMcpPayload {
+		if mcpPayload != nil {
 			if _, err := writeAgentLaunchFile(directory, filepath.Join(plugin, ".mcp.json"), string(mcpPayload)+"\n"); err != nil {
 				return args, env, false
 			}
@@ -1104,10 +1365,11 @@ func parseCtrlKey(rest string) ([]byte, error) {
 // --- Stdio MCP server for `monkeymux mcp` ---
 
 type orchestratorMcpTool struct {
-	Name        string         `json:"name"`
-	Title       string         `json:"title"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string          `json:"name"`
+	Title       string          `json:"title"`
+	Description string          `json:"description"`
+	InputSchema map[string]any  `json:"inputSchema"`
+	Annotations map[string]bool `json:"annotations,omitempty"`
 }
 
 type orchestratorToolOutcome struct {
@@ -1125,12 +1387,15 @@ const orchestratorNewSessionGuidance = "A request for a “new session” is an 
 const orchestratorMcpInstructions = "A MonkeyMux workspace holds terminal and native chat windows. An agent session is a conversation in a window. " +
 	orchestratorNewSessionGuidance + "Use `create_workspace` only for a separate group of windows. " +
 	orchestratorDelegationGuidance + " " +
+	"Use report_task_status when your task changes phase. Only settle as your final tool call after verifying all work is complete, merged, and needs no user action. " +
 	"Use `monkeymux` to inspect workspaces and windows, see live agent progress " +
 	"(working, blocked on permission/input, done, error, or idle), launch coding agents or shells in terminal or " +
 	"native ACP chat windows, resume recent agent sessions, switch/rename/resize/close windows, configure ACP " +
 	"models and modes, read terminal screens or native ACP transcripts (incrementally with `cursor`/`since_cursor` " +
 	"or filtered with `pattern`), inject prompts or keys, broadcast prompts across windows, wait or register async " +
-	"watches (`watch_windows`) for native ACP wakeups, and alert the user's devices with `notify_user`. " +
+	"watches (`watch_windows`) for native ACP wakeups, report an active git worktree with `set_worktree` so " +
+	"MonkeySSH shows working-tree diffs from that directory instead of the window's starting cwd, and alert the " +
+	"user's devices with `notify_user`. " +
 	"New windows persist in the user's workspace. When opening one, use `create_window` with " +
 	"`kind: \"acp\"` for structured chat, model/mode control, and deterministic prompt delivery with supported " +
 	"agents. Use `kind: \"terminal\"` for TUI sessions or shell commands. " +
@@ -1138,7 +1403,15 @@ const orchestratorMcpInstructions = "A MonkeyMux workspace holds terminal and na
 	"and alert the user with `notify_user` if needed. " +
 	"By default tools target the current MonkeyMux workspace (omit `workspace`), and `create_window` opens new windows " +
 	"in the background (`background: true`) so you do not disrupt the user's active view unless you set `background: false` " +
-	"or call `select_window`. Call `list_windows` first to orient yourself and see which window is yours (`isSelf: true`)."
+	"or call `select_window`. Call `list_windows` first to orient yourself and see which window is yours (`isSelf: true`). " +
+	"After creating a pull request or issue, immediately call `report_artifact` with its canonical HTTPS URL, title, " +
+	"repository, number, and current status (`draft` or `open`). Report the same URL again when you observe a status " +
+	"change (`draft`, `open`, `merged`, or `closed`). Also call `report_artifact` with `kind: \"file\"` and `path` " +
+	"for durable local files you create specifically for the user to inspect (such as specs, plans, reports, or " +
+	"generated images), not routine source edits. " +
+	linkedArtifactOrderingGuidance + " " +
+	"Do not report incidental links, repeat unchanged reports, or poll " +
+	"solely to refresh artifacts. Call `remove_artifact` if you reported an artifact in error."
 
 func orchestratorObjectSchema(required []string, properties map[string]any) map[string]any {
 	if required == nil {
@@ -1176,8 +1449,22 @@ var orchestratorWindowParamSchema = map[string]any{
 
 var orchestratorMcpTools = []orchestratorMcpTool{
 	{
-		Name:  "list_workspaces",
-		Title: "List MonkeyMux workspaces",
+		Name:  "report_task_status",
+		Title: "Report this conversation's task status",
+		Description: "Share your own taskStatus in the window list. Use in_progress while working, watching while monitoring checks, review or merge, and needs_input when the user must act. " +
+			"Use settled only as your last tool call when the entire assignment is complete, you verified the merge landed, and neither you nor the user has any follow-up. " +
+			"An idle turn, open PR or queued merge never qualifies. Inbox view folds settled windows. Eligible windows close after three days unless work resumes.",
+		InputSchema: orchestratorObjectSchema([]string{"status"}, map[string]any{
+			"status":       map[string]any{"type": "string", "enum": []string{"in_progress", "watching", "needs_input", "settled"}},
+			"complete":     map[string]any{"type": "boolean", "description": "Required true for settled. All requested work and verification are complete."},
+			"merged":       map[string]any{"type": "boolean", "description": "Required true for settled. You verified all required changes are merged."},
+			"no_follow_up": map[string]any{"type": "boolean", "description": "Required true for settled. No action, decision, review or monitoring remains for anyone."},
+		}),
+	},
+	{
+		Name:        "list_workspaces",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "List MonkeyMux workspaces",
 		Description: "List all running MonkeyMux workspaces on this machine with their window counts, " +
 			"attached clients, active window, and which workspace is current.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
@@ -1217,7 +1504,11 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			},
 			"yolo": map[string]any{
 				"type":        "boolean",
-				"description": "When launching `agent`, include its auto-approve permission flags.",
+				"description": "When launching `agent`, enable or disable auto-approve permissions. Omit to inherit from your current session. Cannot be combined with `read_only: true`.",
+			},
+			"read_only": map[string]any{
+				"type":        "boolean",
+				"description": "When launching `agent`, restrict the window to read-only permissions (disables auto-approve, applies read-only CLI flags when supported, and defaults `orchestrator_mcp` to false). Omit to inherit from your current session. Cannot be combined with `yolo: true`.",
 			},
 			"resume_session": map[string]any{
 				"type":        "string",
@@ -1286,16 +1577,18 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "list_available_agents",
-		Title: "List available coding agents",
+		Name:        "list_available_agents",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "List available coding agents",
 		Description: "List every coding agent MonkeyMux supports, whether its terminal CLI and native ACP " +
 			"provider are installed on PATH on this machine, its permission flags, whether terminal " +
 			"launches auto-inject orchestrator MCP tools, and whether session discovery/resume is supported.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{}),
 	},
 	{
-		Name:  "list_recent_sessions",
-		Title: "List recent agent sessions",
+		Name:        "list_recent_sessions",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "List recent agent sessions",
 		Description: "Discover recent coding agent sessions stored on this machine (Claude, Copilot, Codex, " +
 			"OpenCode, Antigravity, Cursor Agent, Muse, and Pi) so you can resume one with `create_window`.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
@@ -1316,8 +1609,9 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "list_windows",
-		Title: "List windows and agent progress",
+		Name:        "list_windows",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "List windows and agent progress",
 		Description: "List all windows in a MonkeyMux workspace with live progress status (working, " +
 			"blocked on permission/input/auth, done, error, idle, or exited), agent identity, live ACP " +
 			"model/mode/subagents and pending approval details, working directory, notifications, and " +
@@ -1373,7 +1667,11 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			},
 			"yolo": map[string]any{
 				"type":        "boolean",
-				"description": "When launching `agent`, pass its auto-approve permission flags when supported.",
+				"description": "When launching `agent`, enable or disable auto-approve permissions (CLI flags for terminal windows, and bridge/provider permissions for `kind: \"acp\"`). Omit to inherit from your current session. Cannot be combined with `read_only: true`.",
+			},
+			"read_only": map[string]any{
+				"type":        "boolean",
+				"description": "When launching `agent`, restrict the window to read-only permissions (selects a read-only/plan mode and denies non-read permission requests for `kind: \"acp\"`, applies read-only CLI flags when supported for terminal windows, and defaults `orchestrator_mcp` to false). Omit to inherit from your current session. Cannot be combined with `yolo: true`.",
 			},
 			"resume_session": map[string]any{
 				"type":        "string",
@@ -1522,6 +1820,37 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
+		Name:  "set_worktree",
+		Title: "Report active git worktree for a window",
+		Description: "Notify MonkeyMux when a window is working in one or more git worktrees so MonkeySSH shows " +
+			"working-tree diffs from the right location instead of the window's starting directory. By default " +
+			"(`action: \"add\"`), passing `path` adds or promotes that worktree as the active primary while " +
+			"keeping other active worktrees selectable in MonkeySSH. Use `action: \"replace\"` to replace the " +
+			"list with one worktree, `action: \"remove\"` with `path` to unregister one worktree, or " +
+			"`clear: true` / `action: \"clear\"` / `path: \"\"` to clear all reported worktrees. Defaults to " +
+			"your own window if `window` is omitted.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
+			"path": map[string]any{
+				"type": "string",
+				"description": "Path to the git worktree directory (absolute, ~-prefixed, or relative " +
+					"to the window's current directory). Pass \"\" (or set `clear: true`) to clear all reported worktrees.",
+			},
+			"action": map[string]any{
+				"type": "string",
+				"enum": []string{"add", "replace", "remove", "clear"},
+				"description": "How to update the window's active worktrees: \"add\" (default when `path` is non-empty: " +
+					"add or move `path` to primary), \"replace\" (keep only `path`), \"remove\" (remove `path`), " +
+					"or \"clear\" (remove all).",
+			},
+			"clear": map[string]any{
+				"type":        "boolean",
+				"description": "Shorthand for `action: \"clear\"`: clear all reported worktrees and return diffs to the window's normal directory.",
+			},
+		}),
+	},
+	{
 		Name:  "close_window",
 		Title: "Close a window",
 		Description: "Close a MonkeyMux terminal window or stop a native ACP chat window. Refuses to " +
@@ -1536,8 +1865,9 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "read_window",
-		Title: "Read window output and status",
+		Name:        "read_window",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "Read window output and status",
 		Description: "Read a window's current plain-text terminal screen and scrollback (or a native " +
 			"ACP window's live bridge status, recent transcript, pending permission/input prompt details, " +
 			"available models/modes/config options, and active subagents). Returns a `cursor` that you " +
@@ -1662,8 +1992,9 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "wait_for_windows",
-		Title: "Wait for windows to reach a state",
+		Name:        "wait_for_windows",
+		Annotations: map[string]bool{"readOnlyHint": true},
+		Title:       "Wait for windows to reach a state",
 		Description: "Monitor one or more windows and return as soon as ANY (default) or ALL of them " +
 			"finish working, become idle, block on a permission/question prompt, match a regex pattern, " +
 			"produce new output/status changes, or close.",
@@ -1785,6 +2116,85 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"force": map[string]any{
 				"type":        "boolean",
 				"description": "Deliver even if a device appears to be currently viewing the target window (still obeys opt-in preferences and rate limits).",
+			},
+		}),
+	},
+	{
+		Name:  "report_artifact",
+		Title: "Link a PR, issue, or local file to this window",
+		Description: "Attach, update, or reorder a pull request, issue, or durable local file on your own MonkeyMux " +
+			"window so MonkeySSH can surface quick jump pills for the user (opening PRs/issues in the browser " +
+			"and local files over SFTP in MonkeySSH's viewer). Call immediately after creating a PR or issue, " +
+			"and call again with the same URL when its status changes. Upserts idempotently by canonical URL " +
+			"or path and preserves omitted fields. Pinned items stick at the front ahead of unpinned items, and " +
+			"newer items go first within each group. Use `pinned` and `placement` with good judgment: keep the " +
+			"PR being worked on pinned first, let newer artifacts lead behind it, pass `pinned: false` for " +
+			"secondary PRs, and use `placement: \"back\"` for background references.",
+		InputSchema: orchestratorObjectSchema([]string{"kind"}, map[string]any{
+			"kind": map[string]any{
+				"type":        "string",
+				"enum":        []string{"pull_request", "issue", "file"},
+				"description": "Artifact category.",
+			},
+			"url": map[string]any{
+				"type":        "string",
+				"description": "Canonical HTTPS URL (required for pull_request and issue; no embedded credentials).",
+			},
+			"path": map[string]any{
+				"type":        "string",
+				"description": "Remote filesystem path on this host to open over SFTP (required for file; relative paths resolve against the window working directory).",
+			},
+			"title": map[string]any{
+				"type":        "string",
+				"description": "Short human-readable title (e.g. the pull request title or document name).",
+			},
+			"repo": map[string]any{
+				"type":        "string",
+				"description": "Optional repository identifier (e.g. \"owner/repo\"). Inferred automatically from recognized GitHub/GitLab/Bitbucket/Codeberg/Azure URLs when omitted.",
+			},
+			"number": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"description": "Optional pull request or issue number. Inferred automatically from recognized URLs when omitted.",
+			},
+			"ref": map[string]any{
+				"type":        "string",
+				"description": "Optional short reference label when no numeric ID applies.",
+			},
+			"status": map[string]any{
+				"type":        "string",
+				"description": "Optional status for the kind: pull_request (open, draft, merged, closed), issue (open, closed), file (draft, ready).",
+			},
+			"pinned": map[string]any{
+				"type": "boolean",
+				"description": "Stick this artifact in the pinned block at the front so newer unpinned artifacts " +
+					"appear behind it. Defaults to true for newly reported open or draft pull requests and false " +
+					"for other artifacts. On updates, omitting `pinned` keeps the current state, except marking " +
+					"an artifact `merged` or `closed` unpins it automatically unless `pinned: true` is passed.",
+			},
+			"placement": map[string]any{
+				"type": "string",
+				"enum": []string{"front", "back", "keep"},
+				"description": "Where to place this artifact within its group (pinned or unpinned): \"front\" " +
+					"(default for new artifacts and active updates, placing more recent work first), \"back\" " +
+					"(end of the group, e.g. background reference links or a secondary pinned PR), or \"keep\" " +
+					"(preserve current position on updates without reshuffling).",
+			},
+		}),
+	},
+	{
+		Name:  "remove_artifact",
+		Title: "Remove a linked artifact from this window",
+		Description: "Unlink an artifact previously attached to your own MonkeyMux window with `report_artifact`, " +
+			"such as an erroneous URL or path. Do not call this when a PR or issue merges or closes; update its status with `report_artifact` instead.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"url": map[string]any{
+				"type":        "string",
+				"description": "Canonical HTTPS URL of the pull_request or issue artifact to remove.",
+			},
+			"path": map[string]any{
+				"type":        "string",
+				"description": "Filesystem path of the file artifact to remove.",
 			},
 		}),
 	},

@@ -169,6 +169,8 @@ Host _buildHost({
   pushWhenClosed: false,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
+  requirePostQuantum: false,
   createdAt: DateTime.utc(2026),
   updatedAt: DateTime.utc(2026),
 );

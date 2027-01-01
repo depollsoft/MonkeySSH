@@ -928,6 +928,9 @@ final class AcpClient {
   /// relative to subsequent `session/update` notifications and responses in the
   /// same transport read.
   ///
+  /// [maySendAgain] is asked before a prompt that a break in the network took
+  /// goes out again; see [AcpJsonRpcConnection.request].
+  ///
   /// In ACP v2, returns an immediate asynchronous insertion acknowledgement
   /// (`isAsyncAck == true`, optional `messageId`), while turn completion
   /// arrives on `session/update` (`state_update` with `state: "idle"`).
@@ -941,6 +944,7 @@ final class AcpClient {
     void Function()? onSent,
     void Function(AcpPromptResult result)? onResponseReceived,
     void Function(Object error)? onErrorReceived,
+    bool Function()? maySendAgain,
   }) async {
     final result = await connection.request(
       'session/prompt',
@@ -975,15 +979,19 @@ final class AcpClient {
               }
             },
       onError: onErrorReceived,
+      maySendAgain: maySendAgain,
     );
     return AcpPromptResult.fromJson(_requireObject(result), isV2: isV2);
   }
 
   /// Offers input to the running turn, leaving idle fallback to the local queue.
+  ///
+  /// [maySendAgain] is asked as in [prompt].
   Future<AcpSteeringResult> steer({
     required String sessionId,
     required List<AcpContentBlock> content,
     required void Function() onSent,
+    bool Function()? maySendAgain,
   }) async {
     _requireCapability(
       '_session/steering',
@@ -999,6 +1007,7 @@ final class AcpClient {
         },
       },
       onWriteStarted: onSent,
+      maySendAgain: maySendAgain,
     );
     final object = _requireObject(result);
     final reason = AcpJson.string(object, 'reason');
@@ -1082,17 +1091,27 @@ final class AcpClient {
     return AcpSessionSetupResult.fromJson(_requireObject(result)).configOptions;
   }
 
-  /// Sets the legacy ACP session mode.
-  Future<void> setMode({
+  /// Returns the provider's mode, or null for a bare acknowledgement.
+  Future<String?> setMode({
     required String sessionId,
     required String modeId,
     Duration? timeout,
   }) async {
-    await connection.request(
+    final response = await connection.request(
       'session/set_mode',
       params: <String, Object?>{'sessionId': sessionId, 'modeId': modeId},
       timeout: timeout,
     );
+    final result = AcpJson.object(response);
+    if (result == null) return null;
+    for (final fields in [result, AcpJson.object(result['modes'])]) {
+      if (fields == null) continue;
+      for (final key in ['currentModeId', 'modeId']) {
+        final id = AcpJson.identifier(fields, key)?.trim();
+        if (id != null && id.isNotEmpty) return id;
+      }
+    }
+    return null;
   }
 
   /// Sets a provider's legacy ACP model extension.
@@ -1354,7 +1373,10 @@ final class AcpClient {
       case kAcpBridgeSessionSetupMethod:
         final params = AcpJson.object(notification.params);
         if (params != null) {
-          final setup = AcpSessionSetupResult.fromJson(params);
+          final setup = AcpSessionSetupResult.fromJson(
+            params,
+            isReplay: notification.isReplay,
+          );
           final sessionId = setup.sessionId;
           if (sessionId != null && sessionId.isNotEmpty) {
             _latestSessionSetups

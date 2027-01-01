@@ -26,6 +26,8 @@ class SaveHostInput {
     required this.autoConnectRequiresConfirmation,
     required this.isFavorite,
     this.autoForwardPorts = false,
+    this.connectOnLaunch = false,
+    this.requirePostQuantum = false,
     this.password,
     this.tags,
     this.keyId,
@@ -113,6 +115,12 @@ class SaveHostInput {
   /// Whether remote TCP listeners should be forwarded automatically.
   final bool autoForwardPorts;
 
+  /// Whether the app connects to this host by itself when it opens.
+  final bool connectOnLaunch;
+
+  /// Require hybrid key exchange and signatures on this host.
+  final bool requirePostQuantum;
+
   /// Optional custom prefix for this host's `.localhost` proxy domain.
   final String? portProxyName;
 
@@ -160,6 +168,12 @@ final class LeaveAgentPresetUnchanged extends AgentPresetAction {
 // Command
 // ---------------------------------------------------------------------------
 
+/// The original host is unavailable for the requested edit.
+final class HostNotFoundException implements Exception {
+  /// Creates a [HostNotFoundException].
+  const HostNotFoundException();
+}
+
 /// Orchestrates the transactional persistence of a host and its associated
 /// settings (agent preset, CLI launch preferences).
 ///
@@ -206,13 +220,16 @@ class SaveHostCommand {
   }) => _db.transaction(() async {
     final int savedHostId;
 
+    if (existingHost?.id != existingHostId) {
+      throw const HostNotFoundException();
+    }
     if (existingHostId != null && existingHost != null) {
       await _hostRepository.validateProxyName(
         hostId: existingHostId,
         label: input.label,
         customName: input.portProxyName,
       );
-      await _hostRepository.update(
+      final updated = await _hostRepository.update(
         existingHost.copyWith(
           label: input.label,
           hostname: input.hostname,
@@ -237,6 +254,8 @@ class SaveHostCommand {
           tmuxExtraFlags: drift.Value(input.tmuxExtraFlags),
           remoteMuxBackend: drift.Value(input.remoteMuxBackend?.storageValue),
           autoForwardPorts: input.autoForwardPorts,
+          connectOnLaunch: input.connectOnLaunch,
+          requirePostQuantum: input.requirePostQuantum,
           portProxyName: drift.Value(input.portProxyName),
           isFavorite: input.isFavorite,
           notifyAgentAttention: input.notificationPrefs.agentAttention,
@@ -251,6 +270,9 @@ class SaveHostCommand {
           agentOrchestrator: input.agentFeatures.agentOrchestrator,
         ),
       );
+      if (!updated) {
+        throw const HostNotFoundException();
+      }
       savedHostId = existingHostId;
     } else {
       savedHostId = await _hostRepository.insert(
@@ -279,6 +301,8 @@ class SaveHostCommand {
           tmuxExtraFlags: drift.Value(input.tmuxExtraFlags),
           remoteMuxBackend: drift.Value(input.remoteMuxBackend?.storageValue),
           autoForwardPorts: drift.Value(input.autoForwardPorts),
+          connectOnLaunch: drift.Value(input.connectOnLaunch),
+          requirePostQuantum: drift.Value(input.requirePostQuantum),
           portProxyName: drift.Value(input.portProxyName),
           isFavorite: drift.Value(input.isFavorite),
           notifyAgentAttention: drift.Value(

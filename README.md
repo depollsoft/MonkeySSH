@@ -26,7 +26,11 @@ In **Edit Host → Launch after connect**, choose **Plain SSH**, **MonkeyMux** o
 
 In **Hosts**, tap the host to open its default project or tap a folder below it to open that project. **Connections** groups projects that share one SSH login. Close one project to leave its siblings running, or choose **Disconnect all projects** to close the group. The last close releases the shared login. **New connection** creates an independent login. Changes to credentials or the jump route can also require a new login.
 
-When the app comes back from the background or after an unexpected close, MonkeySSH reconnects the hosts and projects that were still open, a few at a time. It waits for you to open a project before starting a shell. To turn this off, use **Settings → Terminal & Input → Reconnect open hosts**. Nearby sync, encrypted host transfers and app backups include project settings. Files and running workspaces stay on the server.
+Once a host has a project besides its default one, tap **projects** in the Hosts header to list everything by project instead. Projects with the same name are grouped across hosts, with each host's open windows underneath. Open projects come first, and the app remembers the view you chose. Default projects are left out because opening their host opens them.
+
+Tap a project heading to collapse the hosts and windows under it. The heading still counts windows whose agents are waiting for you. Tap its pin to keep the project at the top. For a project on a single row, choose **Pin to top** in its menu. The app remembers your collapsed and pinned projects.
+
+When the app comes back from the background or after an unexpected close, MonkeySSH reconnects the hosts and projects that were still open, a few at a time. It waits for you to open a project before starting a shell. To turn this off, use **Settings → Terminal & Input → Reconnect open hosts**. To connect to a host every time you open the app, even if you had closed it, turn on **Edit Host → Connect when the app opens**. Nearby sync, encrypted host transfers and app backups include project settings. Files and running workspaces stay on the server.
 
 ## Give agents project instructions
 
@@ -85,8 +89,14 @@ permission requests. The agent may use its own tools and keep session history.
 | **Files** | SFTP browser, upload/download, remote file creation, direct remote text editing, syntax highlighting, path-aware navigation from terminal output |
 | **Automation** | Snippets, variable-aware snippet insertion, host auto-connect commands, saved agent launch presets |
 | **Networking** | Local and remote port forwards for tunnels, dashboards, previews, and remote services, live per-session forward controls, automatic proxying for detected remote listeners, an in-app browser for forwarded ports with file uploads, downloads, and site permissions, and Android device debugging over the current SSH session |
-| **Keys and trust** | Generate/import/export Ed25519 and RSA keys, verify SSH host fingerprints, track trusted hosts locally |
+| **Keys and trust** | Generate, import and export Ed25519, hybrid ML-DSA-44 + Ed25519 and RSA keys, verify SSH host fingerprints, track trusted hosts locally |
 | **Security and portability** | PIN + biometrics, auto-lock, encrypted offline transfer bundles, encrypted full-app migration packages, no required cloud sync, telemetry sharing off by default |
+
+For post-quantum sign-in, choose **ML-DSA** in **Add SSH Key** or **Generate a post-quantum key** in **Key Login**. The server must accept `ssh-mldsa44-ed25519`, enabled in [OpenSSH 10.6](https://www.openssh.org/txt/release-10.6). Regenerate any experimental `ssh-mldsa44-ed25519@openssh.com` keys before importing them. Ed25519 remains the default for compatibility.
+
+Tap the terminal title to see the negotiated algorithms for the destination and each jump. **Require post-quantum SSH** in the host editor limits new connections to ML-KEM-768 + X25519 key exchange and hybrid ML-DSA-44 + Ed25519 signatures for both the server and your login. Configure each jump separately. First install and test your hybrid login key, confirm the server has a hybrid host key, and verify any changed fingerprint through a trusted channel. Strict mode skips passwords and keyboard-interactive login, including extra prompts. Keep a separate recovery method available. The setting is local to the device for nearby sync and included in encrypted host exports and backups.
+
+Key Login installs the public key over SSH and verifies a new login before switching the host to that key. If a server starts presenting a hybrid host key, verify its new fingerprint with the administrator before replacing a saved key. Session key exchange separately prefers `mlkem768x25519-sha256` whenever the server offers it.
 
 The SFTP editor opens UTF-8 text files up to 10 MB. It shows files over 1 MB in pages, including Markdown source. Use the arrows to turn pages or tap the page number to jump. **Save** writes the entire file, including edits on other pages.
 

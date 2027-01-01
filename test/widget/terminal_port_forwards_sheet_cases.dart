@@ -196,6 +196,8 @@ Host _host({bool autoForwardPorts = false}) => Host(
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 Widget _buildSheetHost({

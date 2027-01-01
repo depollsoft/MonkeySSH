@@ -40,6 +40,10 @@ class _HostKeyTrustDialog extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final isReplacement = request.isReplacement;
+    final hybridChange =
+        isReplacement &&
+        request.presentedHostKey.trustedKeyType == 'ssh-mldsa44-ed25519' &&
+        request.existingKnownHost?.keyType != 'ssh-mldsa44-ed25519';
     final title = isReplacement ? 'Host key changed' : 'Verify host identity';
     final actionLabel = isReplacement ? 'Replace trusted key' : 'Trust host';
     final action = isReplacement
@@ -62,7 +66,11 @@ class _HostKeyTrustDialog extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                isReplacement
+                hybridChange
+                    ? 'The server presented a new hybrid ML-DSA + Ed25519 key. '
+                          'Verify its fingerprint with the server administrator '
+                          'before replacing your trusted key.'
+                    : isReplacement
                     ? 'The server presented a different SSH host key than the '
                           'one previously trusted for this destination.'
                     : 'This host has not been seen before. Verify the server\'s '

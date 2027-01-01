@@ -130,9 +130,20 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 		if _, exists := descriptions[tool.Name]; exists {
 			t.Fatalf("duplicate tool name %q", tool.Name)
 		}
+		wantReadOnly := slices.Contains([]string{
+			"list_workspaces", "list_available_agents", "list_recent_sessions",
+			"list_windows", "read_window", "wait_for_windows",
+		}, tool.Name)
+		if got := tool.Annotations["readOnlyHint"]; got != wantReadOnly {
+			t.Errorf("%s readOnlyHint = %t, want %t", tool.Name, got, wantReadOnly)
+		}
 		descriptions[tool.Name] = tool.Description
 		props := tool.InputSchema["properties"].(map[string]any)
 		switch tool.Name {
+		case "report_task_status", "report_artifact", "remove_artifact":
+			if props["workspace"] != nil || props["window"] != nil {
+				t.Errorf("%s must only address the calling conversation", tool.Name)
+			}
 		case "list_workspaces", "list_available_agents", "list_recent_sessions":
 		default:
 			if props["workspace"] == nil {
@@ -153,10 +164,21 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Fatalf("tool %q missing object inputSchema", tool.Name)
 		}
 	}
-	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions"} {
+	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions", "report_task_status", "set_worktree", "report_artifact", "remove_artifact"} {
 		if descriptions[name] == "" {
 			t.Errorf("missing tool %s", name)
 		}
+	}
+	if !strings.Contains(initResult.Instructions, "set_worktree") {
+		t.Errorf("expected instructions to mention set_worktree, got %q", initResult.Instructions)
+	}
+	setWorktreeProps := orchestratorToolProperties("set_worktree")
+	if setWorktreeProps["path"] == nil || setWorktreeProps["action"] == nil || setWorktreeProps["clear"] == nil || setWorktreeProps["window"] == nil {
+		t.Fatalf("unexpected set_worktree properties: %v", setWorktreeProps)
+	}
+	reportArtifactProps := orchestratorToolProperties("report_artifact")
+	if reportArtifactProps["pinned"] == nil || reportArtifactProps["placement"] == nil {
+		t.Fatalf("unexpected report_artifact ordering properties: %v", reportArtifactProps)
 	}
 	for source, guidance := range map[string]string{
 		"initialize":       initResult.Instructions,
@@ -265,13 +287,18 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		orchestratorWindowTokenEnvVar + "=tok123",
 	}
 
-	// Claude: --mcp-config precedes --settings so variadic --mcp-config cannot
-	// consume trailing positional prompts.
+	// Claude: --mcp-config precedes --append-system-prompt and --settings so
+	// variadic --mcp-config cannot consume trailing positional prompts.
 	claudeLaunch, err := prepareAgentLaunch("claude", []string{"fix the tests"}, env, exe)
 	if err != nil {
 		t.Fatalf("claude prepareAgentLaunch: %v", err)
 	}
-	if len(claudeLaunch.args) < 4 || claudeLaunch.args[0] != "--mcp-config" || claudeLaunch.args[2] != "--settings" {
+	if len(claudeLaunch.args) < 6 ||
+		claudeLaunch.args[0] != "--mcp-config" ||
+		claudeLaunch.args[2] != "--append-system-prompt" ||
+		!strings.Contains(claudeLaunch.args[3], "set_worktree") ||
+		!strings.Contains(claudeLaunch.args[3], "report_artifact") ||
+		claudeLaunch.args[4] != "--settings" {
 		t.Fatalf("unexpected claude args ordering: %q", claudeLaunch.args)
 	}
 	if claudeLaunch.args[len(claudeLaunch.args)-1] != "fix the tests" {
@@ -389,15 +416,18 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		t.Fatalf("expected opt-out claude args to omit --mcp-config: %q", disabledClaude.args)
 	}
 
-	// Windows helper injects MCP configs cleanly across all 5 wrapped tools
-	// without injecting unrelated Claude --settings overrides.
+	// Windows helper injects MCP configs and built-in worktree guidance cleanly
+	// across all 5 wrapped tools without injecting unrelated Claude --settings overrides.
 	for _, tool := range []string{"claude", "copilot", "codex", "opencode", "cursor-agent"} {
 		winArgs, winEnv, changed := prepareWindowsOrchestratorMcpLaunch(tool, []string{"prompt"}, env, exe)
 		if !changed {
 			t.Fatalf("prepareWindowsOrchestratorMcpLaunch(%q) did not inject", tool)
 		}
-		if tool == "claude" && (len(winArgs) != 4 || winArgs[0] != "--mcp-config" || winArgs[2] != "--" || winArgs[3] != "prompt") {
+		if tool == "claude" && (len(winArgs) != 5 || winArgs[0] != "--mcp-config" || winArgs[2] != "--append-system-prompt" || !strings.Contains(winArgs[3], "set_worktree") || !strings.Contains(winArgs[3], "report_artifact") || winArgs[4] != "prompt") {
 			t.Fatalf("windows claude args = %q", winArgs)
+		}
+		if tool == "codex" && !strings.Contains(strings.Join(winArgs, " "), "developer_instructions=") {
+			t.Fatalf("windows codex missing developer_instructions: %q", winArgs)
 		}
 		if tool == "opencode" {
 			if _, ok := envLookupValue(winEnv, "OPENCODE_CONFIG_CONTENT"); !ok {
@@ -407,7 +437,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 	}
 	// Windows Claude with leading flag omits unnecessary "--".
 	winClaudeFlagArgs, _, changed := prepareWindowsOrchestratorMcpLaunch("claude", []string{"--resume", "abc"}, env, exe)
-	if !changed || len(winClaudeFlagArgs) != 4 || winClaudeFlagArgs[0] != "--mcp-config" || winClaudeFlagArgs[2] != "--resume" {
+	if !changed || len(winClaudeFlagArgs) != 6 || winClaudeFlagArgs[0] != "--mcp-config" || winClaudeFlagArgs[2] != "--append-system-prompt" || winClaudeFlagArgs[4] != "--resume" {
 		t.Fatalf("windows claude flag args = %q", winClaudeFlagArgs)
 	}
 }
@@ -1084,5 +1114,37 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 		!strings.Contains(decoded, `& 'C:\Program Files\Agent\agent.exe' '--flag' 'a&b | c''d';`) ||
 		!strings.Contains(decoded, "$LASTEXITCODE") {
 		t.Fatalf("unexpected decoded Windows PowerShell script: %q", decoded)
+	}
+}
+
+func TestTaskInputAcrossWrites(t *testing.T) {
+	for input, resumes := range map[string]bool{
+		"\x1b[I":                    false,
+		"\x1b[O":                    false,
+		"\x1b[<64;1;1M":             false,
+		"\x1b[<66;1;1M":             false,
+		"\x1b[<67;11;22M":           false,
+		"\x1b[M\142!!":              false,
+		"\x1b[96;1;1M":              false,
+		"\x1b[99;1;1M":              false,
+		"\x1b[100;1;1M":             false,
+		"\x1b[32;1;1M":              true,
+		"\x1b[96;1;1Mx":             true,
+		"\x1b[1;2A":                 true,
+		"\x1b[M\140!!":              false,
+		"\x1b[O\x1b[<65;1;1M\x1b[I": false,
+		"\x1b[<0;1;1M":              true,
+		"\x1b[M !!":                 true,
+		"\x1b[<64;1;1Mhello":        true,
+	} {
+		for i := 0; i <= len(input); i++ {
+			var task windowTask
+			if got := task.inputResumes([]byte(input[:i]), false) || task.inputResumes([]byte(input[i:]), false); got != resumes {
+				t.Fatalf("input %q split at %d resumed=%t, want %t", input, i, got, resumes)
+			}
+			if !resumes && task.inputPrefix != "" {
+				t.Fatalf("left input buffered for %q", input)
+			}
+		}
 	}
 }

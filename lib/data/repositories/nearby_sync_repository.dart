@@ -1045,6 +1045,8 @@ class NearbySyncRepository {
           'agentHandoff',
           'agentOrchestrator',
           'autoForwardPorts',
+          'connectOnLaunch',
+          'requirePostQuantum',
           'autoConnectRequiresConfirmation',
           'notifyAgentAttention',
           'notifyAgentFinished',
@@ -1424,6 +1426,8 @@ class NearbySyncRepository {
             : grants.requiresConfirmation[id]! ||
                   grants.changedSnippets.contains(row['autoConnectSnippetId']);
         final host = Host.fromJson({
+          // A peer cannot weaken this device’s SSH policy.
+          'requirePostQuantum': false,
           'notifyAgentAttention': true,
           'notifyAgentFinished': true,
           'notifyWindowAlerts': true,
@@ -1436,6 +1440,7 @@ class NearbySyncRepository {
             'agentHandoff': false,
             'agentOrchestrator': false,
             'autoForwardPorts': false,
+            'connectOnLaunch': false,
             'skipJumpHostOnSsids': null,
             'tmuxExtraFlags': null,
           },

@@ -104,6 +104,10 @@ func (w *muxWindow) applyAgentIdentityPayloadLocked(value string) {
 	if s := w.agentIdentityServer; s != nil && s.agentSessionIDTakenLocked(identity.Tool, identity.ID, w) {
 		return
 	}
+	if w.task.SessionID != "" && w.task.SessionID != identity.ID {
+		w.task = windowTask{}
+		w.taskInput = 0
+	}
 	if w.agentSessionID != identity.ID || w.agentToolLocked() != identity.Tool {
 		w.agentSessionPath, w.agentSessionDir = "", ""
 	}
@@ -115,6 +119,9 @@ func (w *muxWindow) applyAgentIdentityPayloadLocked(value string) {
 	}
 	if !assigned && identity.File != "" {
 		w.agentSessionPath, w.agentSessionDir = identity.File, filepath.Dir(identity.File)
+	}
+	if s := w.agentIdentityServer; s != nil {
+		s.scheduleWindowSessionWorktreeSyncLocked(w)
 	}
 }
 

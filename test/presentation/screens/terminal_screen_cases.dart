@@ -764,6 +764,8 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
         clientImageSignatures: any(named: 'clientImageSignatures'),
       ),
     ).thenAnswer((_) async => true);
+    when(() => watchWindowStatusChanges(any(), any()))
+        .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
   }
 
   MonkeyMuxRecoveryOffer? savedWindows;
@@ -1530,6 +1532,8 @@ Host _buildHost({
   pushWhenClosed: true,
   agentHandoff: agentHandoff,
   agentOrchestrator: agentOrchestrator,
+  connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 const _proMonetizationState = MonetizationState(
@@ -6888,10 +6892,26 @@ void registerTerminalScreenTests({
           ..devicePixelRatio = 1
           ..viewInsets = const FakeViewPadding(bottom: 336);
         addTearDown(tester.view.reset);
+        when(() => sshClient.negotiatedAlgorithms).thenReturn((
+          keyExchange: 'mlkem768x25519-sha256',
+          hostKey: 'ssh-mldsa44-ed25519',
+          clientCipher: 'aes256-gcm@openssh.com',
+          serverCipher: 'aes256-gcm@openssh.com',
+          clientMac: null,
+          serverMac: null,
+        ));
+        when(() => sshClient.authenticationMethods)
+            .thenReturn(['ssh-mldsa44-ed25519']);
         await pumpScreen(tester);
         await _settle(tester);
         await tester.tap(find.text('Terminal test host'));
         await _settle(tester);
+        expect(
+          find.text('Post-quantum key exchange and authentication'),
+          findsOneWidget,
+        );
+        expect(find.text('ssh-mldsa44-ed25519'), findsNWidgets(2));
+        expect(find.text('aes256-gcm@openssh.com'), findsOneWidget);
         final endpoint = find.byWidgetPredicate(
           (widget) =>
               widget is SelectableText &&
@@ -30817,6 +30837,63 @@ void registerTerminalScreenTests({
         await tester.pump();
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+      for (final edge in SystemVerticalBarEdge.values) {
+        testWidgets('stops the upload line at a vertical bar on the '
+            '${edge.name}', (tester) async {
+          // iPhone Duo's outer display, upright and turned on its side.
+          final onLeft = edge == SystemVerticalBarEdge.left;
+          final size = onLeft ? const Size(678, 466) : const Size(466, 678);
+          final insets = FakeViewPadding(
+            left: onLeft ? 84 : 0,
+            right: onLeft ? 0 : 84,
+            bottom: 34,
+          );
+          tester.view
+            ..physicalSize = size
+            ..devicePixelRatio = 1
+            ..padding = insets
+            ..viewPadding = insets;
+          addTearDown(tester.view.reset);
+          final installer = _PromptingMonkeyMuxInstallerService(
+            request: const MonkeyMuxInstallRequest(
+              platform: 'darwin-arm64',
+              version: '0.1.14',
+              size: 1536,
+            ),
+          );
+          addTearDown(installer.progress.dispose);
+
+          await pumpScreen(
+            tester,
+            verticalBar: SystemVerticalBar(
+              edge: edge,
+              itemColumn: onLeft
+                  ? const Rect.fromLTRB(26, 208, 70, 432)
+                  : const Rect.fromLTRB(396, 208, 440, 644),
+            ),
+            overrides: [
+              monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
+            ],
+          );
+          installer.progress.value = {
+            session.connectionId: const MonkeyMuxInstallProgress(
+              uploadedBytes: 1,
+              totalBytes: 2,
+            ),
+          };
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+
+          final line = tester.getRect(
+            find.byKey(const ValueKey('terminal-paste-upload-line')),
+          );
+          expect(line.left, onLeft ? 84 : 0);
+          expect(line.right, onLeft ? size.width : size.width - 84);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+      }
+
       for (final helper in ['matching', 'mismatched', 'missing']) {
         testWidgets(
           'defers MonkeyMux update during agent launch with $helper helper',
@@ -34161,6 +34238,43 @@ void registerTerminalScreenTests({
         expect(scrolledTerminalView.inlineUnderlines, [initialUnderline]);
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+      testWidgets('path underlines follow a resize in the same frame', (
+        tester,
+      ) async {
+        addTearDown(tester.view.reset);
+        await pumpScreen(tester);
+        final terminal = session.terminal!
+          ..write(
+            [
+              for (var i = 0; i < 40; i++) 'line $i ${'word ' * 30}',
+              'see ~/Code/flutty now',
+            ].join('\r\n'),
+          );
+        await _settle(tester);
+
+        List<String> underlined() => [
+          for (final underline
+              in tester
+                  .widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView))
+                  .inlineUnderlines)
+            terminal.buffer.lines[underline.row].getText(
+              underline.startColumn,
+              underline.endColumn + 1,
+            ),
+        ];
+        expect(underlined(), ['~/Code/flutty']);
+
+        final columns = terminal.viewWidth;
+        final size = tester.view.physicalSize;
+        // Output that came just before must not delay them.
+        terminal.write(' and then');
+        await tester.pump();
+        tester.view.physicalSize = Size(size.width / 2, size.height);
+        await tester.pump();
+        expect(terminal.viewWidth, lessThan(columns));
+        expect(underlined(), ['~/Code/flutty']);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
       testWidgets(
         'verified relative paths gain an underline after verification completes',
         (tester) async {
@@ -35835,13 +35949,17 @@ class _TerminalFakeAuthorizedKeyInstallService
   }) async => const KeyLoginVerification(success: true);
 
   @override
-  Future<void> switchHostToKey(
-    int hostId,
-    int keyId, {
-    required bool removePassword,
-  }) async => switches.add((
-    hostId: hostId,
-    keyId: keyId,
-    removePassword: removePassword,
-  ));
+  Future<bool> switchHostToKey(
+    SshSession session,
+    Host verified,
+    SshKey key, {
+    bool removePassword = false,
+  }) async {
+    switches.add((
+      hostId: verified.id,
+      keyId: key.id,
+      removePassword: removePassword,
+    ));
+    return true;
+  }
 }

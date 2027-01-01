@@ -807,6 +807,9 @@ final class AcpDiffPatch implements AcpExtensible {
   );
 }
 
+/// The [AcpDiffPatch.format] of [AcpToolDiff.leftOut].
+const kAcpLeftOutDiffFormat = 'monkeymux_left_out';
+
 /// A file diff attached to a tool call (supports both v1 `path`/`oldText`/
 /// `newText` and v2 `changes` + optional `patch`).
 @immutable
@@ -821,6 +824,25 @@ final class AcpToolDiff extends AcpToolContent {
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
+
+  /// Stands for a diff of the file at [path], or of all in [changes], that is
+  /// too large to keep.
+  factory AcpToolDiff.leftOut(
+    String path, {
+    List<AcpDiffChange> changes = const [],
+  }) => AcpToolDiff(
+    path: path,
+    newText: '',
+    patch: const AcpDiffPatch(format: kAcpLeftOutDiffFormat, text: ''),
+    changes: List.unmodifiable([
+      for (final change in changes)
+        AcpDiffChange(
+          operation: change.operation,
+          path: change.path,
+          oldPath: change.oldPath,
+        ),
+    ]),
+  );
 
   /// Parses a tool diff.
   factory AcpToolDiff.fromJson(AcpJsonMap json) {
@@ -869,6 +891,9 @@ final class AcpToolDiff extends AcpToolContent {
 
   /// Whether this diff carries ACP v2 structured `changes` or `patch`.
   bool get isV2 => changes.isNotEmpty || patch != null;
+
+  /// Whether this is an [AcpToolDiff.leftOut].
+  bool get isLeftOut => patch?.format == kAcpLeftOutDiffFormat;
 
   @override
   final AcpJsonMap meta;
@@ -2324,6 +2349,7 @@ final class AcpPermissionRequest implements AcpExtensible {
     this.title,
     this.description,
     this.subject,
+    this.hasAmbiguousOrUnsafeShape = false,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
@@ -2338,6 +2364,10 @@ final class AcpPermissionRequest implements AcpExtensible {
     );
     final rawV1ToolCall = AcpJson.objectField(json, 'toolCall');
     final isV2 = rawV1ToolCall == null && json.containsKey('title');
+    final ambiguousOrUnsafe = _permissionRequestHasAmbiguousOrUnsafeShape(
+      json,
+      isV2: isV2,
+    );
     if (isV2) {
       final title = AcpJson.string(json, 'title');
       final description = AcpJson.string(json, 'description');
@@ -2373,6 +2403,7 @@ final class AcpPermissionRequest implements AcpExtensible {
         title: title,
         description: description,
         subject: subject,
+        hasAmbiguousOrUnsafeShape: ambiguousOrUnsafe,
         meta: AcpJson.meta(json),
         extensions: AcpJson.extensions(json, const [
           'sessionId',
@@ -2388,6 +2419,7 @@ final class AcpPermissionRequest implements AcpExtensible {
       sessionId: sessionId,
       toolCall: AcpToolCallUpdate.fromJson(toolCall),
       options: options,
+      hasAmbiguousOrUnsafeShape: ambiguousOrUnsafe,
       meta: AcpJson.meta(json),
       extensions: AcpJson.extensions(json, const [
         'sessionId',
@@ -2395,6 +2427,89 @@ final class AcpPermissionRequest implements AcpExtensible {
         'options',
       ]),
     );
+  }
+
+  static bool _permissionRequestHasAmbiguousOrUnsafeShape(
+    AcpJsonMap json, {
+    required bool isV2,
+  }) {
+    final rawToolCallField = json['toolCall'];
+    final rawSubjectField = json['subject'];
+    if (rawToolCallField != null && rawToolCallField is! Map) return true;
+    if (rawSubjectField != null && rawSubjectField is! Map) return true;
+
+    final rawV1ToolCall = AcpJson.objectField(json, 'toolCall');
+    final rawSubject = AcpJson.objectField(json, 'subject');
+    final rawSubjectToolCallField = rawSubject?['toolCall'];
+    if (rawSubjectToolCallField != null && rawSubjectToolCallField is! Map) {
+      return true;
+    }
+    final rawSubjectToolCall = rawSubject == null
+        ? null
+        : AcpJson.objectField(rawSubject, 'toolCall');
+
+    String? canonicalId;
+    bool inspectToolCallId(AcpJsonMap? obj) {
+      if (obj == null || !obj.containsKey('toolCallId')) return true;
+      final raw = obj['toolCallId'];
+      if (raw == null) return true;
+      if (raw is! String) return false;
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) return true;
+      if (canonicalId == null) {
+        canonicalId = trimmed;
+        return true;
+      }
+      return canonicalId == trimmed;
+    }
+
+    if (!inspectToolCallId(rawV1ToolCall) ||
+        !inspectToolCallId(rawSubject) ||
+        !inspectToolCallId(rawSubjectToolCall)) {
+      return true;
+    }
+
+    if (rawSubject != null) {
+      final rawType = rawSubject['type'];
+      if (rawType != null && rawType is! String) return true;
+      final subjectType = (rawType as String?)?.trim().toLowerCase() ?? '';
+      if (!isV2) {
+        if (subjectType != 'tool_call') return true;
+        if (rawSubjectToolCall != null) {
+          final v1Kind = AcpJson.string(
+            rawV1ToolCall ?? const {},
+            'kind',
+          )?.trim().toLowerCase();
+          final subjKind = AcpJson.string(
+            rawSubjectToolCall,
+            'kind',
+          )?.trim().toLowerCase();
+          if (v1Kind != null &&
+              v1Kind.isNotEmpty &&
+              subjKind != null &&
+              subjKind.isNotEmpty &&
+              v1Kind != subjKind) {
+            return true;
+          }
+          final subjParsed = AcpToolCallUpdate.fromJson(rawSubjectToolCall);
+          if (subjParsed.toolKind != null &&
+              subjParsed.toolKind != AcpToolKind.read &&
+              subjParsed.toolKind != AcpToolKind.search &&
+              subjParsed.toolKind != AcpToolKind.think) {
+            return true;
+          }
+          final subjContent = subjParsed.content;
+          if (subjContent != null &&
+              subjContent.any(
+                (item) =>
+                    item is! AcpToolContentBlock && item is! AcpToolTerminal,
+              )) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
   /// Session requesting permission.
@@ -2413,6 +2528,11 @@ final class AcpPermissionRequest implements AcpExtensible {
 
   /// Prompt-only title on ACP v2 permission requests.
   final String? title;
+
+  /// Whether the raw JSON payload carried mixed/conflicting v1 and v2 fields,
+  /// malformed identifiers, or a non-`tool_call` `subject` on a non-v2 frame
+  /// that must fail closed under policy enforcement.
+  final bool hasAmbiguousOrUnsafeShape;
 
   /// Optional prompt-only description on ACP v2 permission requests.
   final String? description;

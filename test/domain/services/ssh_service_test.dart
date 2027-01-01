@@ -206,6 +206,7 @@ class _AuthenticationFixture {
             onUserInfoRequest,
             identities,
             keepAliveInterval,
+            requirePostQuantum = false,
           }) {
             fixture
               ..capturedIdentities = identities
@@ -279,6 +280,7 @@ class _JumpReconnectFixture {
             onUserInfoRequest,
             identities,
             keepAliveInterval,
+            requirePostQuantum = false,
           }) {
             final isJump = clientIndex++ == 0;
             final client = isJump ? jumpClient : MockSshClient();
@@ -395,6 +397,7 @@ class _ReconnectFixture {
             onUserInfoRequest,
             identities,
             keepAliveInterval,
+            requirePostQuantum = false,
           }) {
             final step = steps[fixture.clients.length];
             final client = MockSshClient();
@@ -631,6 +634,8 @@ Host _automaticForwardHost({
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 Future<void> _waitUntil(bool Function() condition) async {
@@ -10210,6 +10215,44 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(config.identityKeys, isNull);
     });
 
+    test(
+      'Auto prefers hybrid keys before the cap, strict mode checks parsed keys',
+      () async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final keys = KeyRepository(db, SecretEncryptionService.forTesting());
+        final service = SshService(
+          keyRepository: keys,
+          knownHostsRepository: KnownHostsRepository(db),
+          socketConnector: (_, _, {timeout}) =>
+              fail('Must fail before opening a socket'),
+        );
+        for (var i = 0; i < 6; i++) {
+          await keys.insert(
+            SshKeysCompanion.insert(
+              name: 'Key $i',
+              keyType: i == 5 ? 'ssh-mldsa44-ed25519' : 'ssh-ed25519',
+              publicKey: 'ignored',
+              privateKey: sshEd25519PrivateKey,
+            ),
+          );
+        }
+        final config = await service.buildTestConnectionConfig(
+          hostname: 'example.com',
+          port: 22,
+          username: 'test',
+          password: 'unused',
+          requirePostQuantum: true,
+        );
+        expect(config.password, isNull);
+        expect(config.identityKeys, hasLength(5));
+        expect(config.identityKeys!.first.name, 'Key 5');
+        final result = await service.connect(config);
+        expect(result.success, isFalse);
+        expect(result.error, contains('login key'));
+      },
+    );
+
     test('buildTestConnectionConfig uses Auto keys capped at 5 when no key or password is set', () async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
@@ -10673,6 +10716,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               identityLists.add(identities);
               final client = MockSshClient();
@@ -10768,6 +10812,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
                   onUserInfoRequest,
                   identities,
                   keepAliveInterval,
+                  requirePostQuantum = false,
                 }) {
                   if (phase == 'jump' && !identical(socket, endpoint)) {
                     return jump;
@@ -10842,6 +10887,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
                 onUserInfoRequest,
                 identities,
                 keepAliveInterval,
+                requirePostQuantum = false,
               }) {
                 clientFactoryCalls++;
                 when(() => client.authenticated).thenAnswer((_) async {
@@ -10895,6 +10941,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               clientFactoryCalls++;
               return MockSshClient();
@@ -10962,6 +11009,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               clientFactoryCalls++;
               when(() => client.authenticated).thenAnswer((_) async {
@@ -12148,6 +12196,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               // The jump host's first sign-in stalls after the password, its
               // second succeeds, and the destination then signs in unasked.
@@ -12254,6 +12303,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
                 onUserInfoRequest,
                 identities,
                 keepAliveInterval,
+                requirePostQuantum = false,
               }) {
                 clientFactoryCalls++;
                 when(() => client.authenticated).thenAnswer((_) async {
@@ -12352,6 +12402,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               final client = clientIndex == 0 ? firstClient : retryClient;
               clientIndex++;
@@ -12443,6 +12494,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               clientFactoryCalls++;
               when(() => client.authenticated).thenAnswer((_) async {
@@ -12483,6 +12535,69 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
       expect(storedHost, isNotNull);
       expect(storedHost!.hostKey, originalHostKey.encodedHostKey);
+    });
+
+    test('strict first contact distinguishes signature, socket and algorithm failures', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final config = SshConnectionConfig(
+        hostname: 'example.com',
+        port: 22,
+        username: 'tester',
+        requirePostQuantum: true,
+        privateKey: OpenSSHMlDsa44Ed25519KeyPair.generate('test').toPem(),
+      );
+      for (final (reason, expected, unreachable) in [
+        (
+          SSHHostkeyError('Signature verification failed'),
+          'Host key verification failed: Signature verification failed',
+          false,
+        ),
+        (
+          SSHSocketError(const SocketException('closed')),
+          'The SSH connection failed.',
+          true,
+        ),
+        for (final algorithm in ['key exchange', 'host key'])
+          (
+            SSHInternalError(StateError('No matching $algorithm algorithm')),
+            'Post-quantum SSH requires',
+            false,
+          ),
+      ]) {
+        final client = MockSshClient();
+        when(client.close).thenAnswer((_) async {});
+        when(() => client.authenticated).thenAnswer(
+          (_) => Future<void>.error(
+            SSHAuthAbortError(
+              'Connection closed before authentication',
+              reason,
+            ),
+          ),
+        );
+        final service = SshService(
+          knownHostsRepository: KnownHostsRepository(db),
+          hostKeyPromptHandler: (_) =>
+              fail('Must not prompt for an unverified key'),
+          socketConnector: (_, _, {timeout}) async =>
+              _DestroyTrackingSocket(_FakeHostKeySocket(Uint8List(0))),
+          clientFactory: (
+            socket, {
+            required username,
+            onVerifyHostKey,
+            onPasswordRequest,
+            onUserInfoRequest,
+            identities,
+            keepAliveInterval,
+            requirePostQuantum = false,
+          }) => client,
+        );
+        final result = await service.connect(config);
+        expect(result.success, isFalse);
+        expect(result.error, startsWith(expected));
+        expect(result.unreachable, unreachable);
+        verify(client.close).called(1);
+      }
     });
 
     test('connect reports wrapped SSHHostkeyError without prompting when the '
@@ -12526,6 +12641,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               when(() => client.authenticated).thenAnswer(
                 (_) => Future<void>.error(
@@ -12585,6 +12701,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               when(() => client.authenticated).thenAnswer((_) async {
                 final bytes = await (socket as HostKeySource).hostKeyBytes;
@@ -12683,6 +12800,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               when(() => client.authenticated).thenAnswer((_) async {
                 final bytes = await (socket as HostKeySource).hostKeyBytes;
@@ -12707,34 +12825,43 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(result.error, contains('changed between verification'));
     });
 
-    test('refused jump-host forward returns a failed connection through cancellation guard', () async {
-      final fixture = await _AuthenticationFixture.create(
-        hostname: 'jump.example.com',
-        keyBytes: [1, 2, 3],
-      );
-      when(() => fixture.client.forwardLocal('target.example.com', 22))
-          .thenAnswer(
-            (_) => Future<SSHForwardChannel>.error(
-              SSHChannelOpenError(1, 'administratively prohibited'),
-            ),
-          );
-      final result = await fixture.service.connect(
-        const SshConnectionConfig(
-          hostname: 'target.example.com',
-          port: 22,
-          username: 'tester',
-          jumpHost: SshConnectionConfig(
+    for (final (code, reason, unreachable) in [
+      (1, 'administratively prohibited', false),
+      (2, 'No route to host', true),
+    ]) {
+      test(
+        'refused jump-host forward ($reason) returns a failed connection through cancellation guard',
+        () async {
+          final fixture = await _AuthenticationFixture.create(
             hostname: 'jump.example.com',
-            port: 22,
-            username: 'tester',
-          ),
-        ),
-        cancellationToken: SshConnectionCancellationToken(),
+            keyBytes: [1, 2, 3],
+          );
+          when(() => fixture.client.forwardLocal('target.example.com', 22))
+              .thenAnswer(
+                (_) => Future<SSHForwardChannel>.error(
+                  SSHChannelOpenError(code, reason),
+                ),
+              );
+          final result = await fixture.service.connect(
+            const SshConnectionConfig(
+              hostname: 'target.example.com',
+              port: 22,
+              username: 'tester',
+              jumpHost: SshConnectionConfig(
+                hostname: 'jump.example.com',
+                port: 22,
+                username: 'tester',
+              ),
+            ),
+            cancellationToken: SshConnectionCancellationToken(),
+          );
+          expect(result.success, isFalse);
+          expect(result.error, contains('refused the tunnel'));
+          expect(result.unreachable, unreachable);
+          verify(fixture.client.close).called(1);
+        },
       );
-      expect(result.success, isFalse);
-      expect(result.error, contains('refused the tunnel'));
-      verify(fixture.client.close).called(1);
-    });
+    }
 
     test(
       'cancelled channel open consumes late refusal and teardown failure',
@@ -12802,6 +12929,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               final client = clientIndex == 0 ? jumpClient : targetClient;
               final hostKeyBytes = socket is HostKeySource
@@ -12920,6 +13048,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               final client = clientIndex == 0 ? jumpClient : targetClient;
               final hostKeyBytes = (socket as HostKeySource).hostKeyBytes;
@@ -12980,6 +13109,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
                 onUserInfoRequest,
                 identities,
                 keepAliveInterval,
+                requirePostQuantum = false,
               }) {
                 when(() => client.authenticated).thenAnswer((_) async {
                   final bytes = await (socket as HostKeySource).hostKeyBytes;
@@ -13059,6 +13189,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
                 onUserInfoRequest,
                 identities,
                 keepAliveInterval,
+                requirePostQuantum = false,
               }) {
                 final client = clientIndex == 0 ? firstClient : retryClient;
                 final shouldFailAuth = clientIndex == 1;
@@ -13623,6 +13754,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               clientFactoryCalls++;
               return MockSshClient();
@@ -13717,6 +13849,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           onUserInfoRequest,
           identities,
           keepAliveInterval,
+          requirePostQuantum = false,
         }) => client,
       );
 
@@ -14204,6 +14337,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
                 onUserInfoRequest,
                 identities,
                 keepAliveInterval,
+                requirePostQuantum = false,
               }) {
                 plainClients.add(username);
                 return fakeClient(socket, onVerifyHostKey);
@@ -14218,6 +14352,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
                 onUserInfoRequest,
                 identities,
                 keepAliveInterval,
+                requirePostQuantum = false,
               }) {
                 servedHandler = agentHandler;
                 return destinationClient = fakeClient(socket, onVerifyHostKey);
@@ -14292,6 +14427,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               capturedPassword = onPasswordRequest;
               capturedUserInfo = onUserInfoRequest;
@@ -14396,6 +14532,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               onUserInfoRequest,
               identities,
               keepAliveInterval,
+              requirePostQuantum = false,
             }) {
               final client = MockSshClient();
               when(client.close).thenAnswer((_) async {});

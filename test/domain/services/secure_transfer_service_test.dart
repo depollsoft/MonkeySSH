@@ -558,6 +558,45 @@ void main() {
         expect(await legacyKeyKept(), isFalse);
       });
 
+      test('only a full backup restores connect on launch', () async {
+        final id = await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'alpha',
+                hostname: 'alpha.example.com',
+                username: 'demo',
+                connectOnLaunch: const Value(true),
+                requirePostQuantum: const Value(true),
+              ),
+            );
+        final single = await transferService.decryptPayload(
+          encodedPayload: await transferService.createHostPayload(
+            host: (await hostRepository.getById(id))!,
+            transferPassphrase: 'launch-pass',
+          ),
+          transferPassphrase: 'launch-pass',
+        );
+        final imported = await transferService.importHostPayload(single);
+        expect(imported.connectOnLaunch, isFalse);
+        expect(imported.requirePostQuantum, isTrue);
+        await hostRepository.delete(imported.id);
+
+        final full = await transferService.decryptPayload(
+          encodedPayload: await transferService.createFullMigrationPayload(
+            transferPassphrase: 'launch-pass',
+          ),
+          transferPassphrase: 'launch-pass',
+        );
+        await transferService.importFullMigrationPayload(
+          payload: full,
+          mode: MigrationImportMode.replace,
+        );
+        final restored = await db.select(db.hosts).getSingle();
+        expect(restored.connectOnLaunch, isTrue);
+        expect(restored.requirePostQuantum, isTrue);
+      });
+
       test('round-trips per-host agent handoff and orchestrator across host '
           'and full migration transfers', () async {
         final alphaId = await db
@@ -967,6 +1006,36 @@ void main() {
         }
       });
     });
+
+    test('Inbox view is not exported', () async {
+      await SettingsService(db).setBool(SettingKeys.muxInboxView, value: true);
+      final data = await transferService.createMigrationData();
+      expect(
+        data['settings']! as Map,
+        isNot(contains(SettingKeys.muxInboxView)),
+      );
+    });
+
+    for (final mode in [
+      MigrationImportMode.merge,
+      MigrationImportMode.replace,
+    ]) {
+      test(
+        'Inbox view survives $mode with and without a foreign choice',
+        () async {
+          const key = SettingKeys.muxInboxView;
+          await SettingsService(db).setBool(key, value: true);
+          final data = await transferService.createMigrationData();
+          final settings = (data['settings']! as Map)..remove(key);
+          await transferService.importMigrationData(data: data, mode: mode);
+          expect(await SettingsService(db).getBool(key), isTrue);
+
+          settings[key] = 'false';
+          await transferService.importMigrationData(data: data, mode: mode);
+          expect(await SettingsService(db).getBool(key), isTrue);
+        },
+      );
+    }
 
     test(
       'imports a public-only key payload without inventing a private key',

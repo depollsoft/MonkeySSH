@@ -3,6 +3,20 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/src/ssh_hostkey.dart';
 import 'package:dartssh2/src/ssh_key_pair.dart';
+import 'package:dartssh2/src/utils/compute.dart';
+
+/// Keep the variable cost of ML-DSA signing off the UI isolate during login
+/// and when a remote process asks the forwarded agent for a signature.
+extension SSHIdentitySigning on SSHIdentity {
+  /// Signs a challenge with this identity, offloading composite signing.
+  FutureOr<SSHSignature> signForAuthentication(Uint8List data) {
+    final identity = this;
+    if (identity is OpenSSHMlDsa44Ed25519KeyPair) {
+      return sshCompute(identity.sign, data);
+    }
+    return sign(data);
+  }
+}
 
 /// Represents an identity capable of authenticating an SSH session.
 ///

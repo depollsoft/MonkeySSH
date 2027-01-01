@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
+import 'acp_permission_policy.dart';
+
 final _bridgeIdPattern = RegExp(r'^[a-f0-9]{32}$');
 
 /// Returns whether [bridgeId] is a valid opaque MonkeyMux ACP identifier.
@@ -85,6 +87,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.sessionId,
     this.openSessionIds = const {},
     this.recoveryPending = false,
+    this.recoveryMode,
     this.drainingExit = false,
     this.sessionTitle,
     this.cwd,
@@ -95,6 +98,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.activeSubagentCount = 0,
     this.inFlightSessionRefs,
     this.writer,
+    this.permissionPolicy,
   });
 
   /// Opaque bridge identifier.
@@ -105,6 +109,10 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// The helper restarted this adapter but has yet to load its saved chat.
   final bool recoveryPending;
+
+  /// Provider mode to restore on the first load, or after that loader
+  /// disconnected before it could finish setting the mode.
+  final String? recoveryMode;
 
   /// Most recent setup on the bridge. It can belong to a sibling fork.
   final String? sessionId;
@@ -204,6 +212,10 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// Client holding the input lease, when a lease-aware helper reports one.
   final MonkeyMuxAcpLeaseHolder? writer;
+
+  /// Effective permission policy configured on the bridge for its active
+  /// session, when reported by a current helper.
+  final AcpPermissionPolicy? permissionPolicy;
 }
 
 /// The client holding a bridge's input lease, as listed by the helper.

@@ -92,12 +92,18 @@ abstract final class SettingKeys {
   /// Ask before closing a tmux or MonkeyMux terminal window.
   static const confirmMuxWindowClose = 'confirm_mux_window_close';
 
+  /// Fold unattended work in MonkeyMux window lists.
+  static const muxInboxView = 'mux_inbox_view';
+
   /// Whether the large-screen mux sidebar stays expanded across connections
   /// and app runs.
   static const muxSidebarExpanded = 'mux_sidebar_expanded';
 
   /// Show Pro account-usage rings on the active MonkeyMux agent icon.
   static const showUsageRings = 'show_usage_rings';
+
+  /// Float linked PR, issue, and file pills at the top of chats and terminals.
+  static const showLinkedArtifactPills = 'show_linked_artifact_pills';
 
   /// Auto-lock timeout in minutes.
   static const autoLockTimeout = 'auto_lock_timeout';
@@ -197,6 +203,17 @@ abstract final class SettingKeys {
   /// Whether to reconnect hosts that were still open when the app comes back,
   /// on launch after an unexpected close or from the background.
   static const autoReconnectOpenHosts = 'auto_reconnect_open_hosts';
+
+  /// Whether Home's Hosts tab groups hosts and windows by project.
+  static const homeGroupsByProject = 'home_groups_by_project';
+
+  /// Projects pinned to the top of Home's project view (JSON array of
+  /// lowercase names).
+  static const homePinnedProjects = 'home_pinned_projects';
+
+  /// Projects collapsed in Home's project view (JSON array of lowercase
+  /// names).
+  static const homeCollapsedProjects = 'home_collapsed_projects';
 
   /// Device-local list of hosts to reconnect after an unexpected app close.
   static const openHostsRestore = 'open_hosts_restore';
@@ -987,6 +1004,12 @@ final confirmMuxWindowCloseNotifierProvider =
       ConfirmMuxWindowCloseNotifier.new,
     );
 
+/// Whether the device's MonkeyMux lists fold work that needs no attention.
+final muxInboxViewProvider = _booleanSettingsProvider(
+  SettingKeys.muxInboxView,
+  defaultValue: false,
+);
+
 /// Notifier for large-screen mux sidebar expansion with optimistic updates
 /// and serialized persistence.
 class MuxSidebarExpandedNotifier extends _AsyncSettingsNotifier<bool> {
@@ -1118,6 +1141,13 @@ final portForwardBrowserLinksNotifierProvider = _booleanSettingsProvider(
 /// Provider for terminal shell completion popups with write capability.
 final shellCompletionsNotifierProvider = _booleanSettingsProvider(
   SettingKeys.shellCompletions,
+  defaultValue: true,
+);
+
+/// Provider controlling whether floating linked-artifact pills are displayed
+/// at the top of chats and terminals.
+final showLinkedArtifactPillsNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.showLinkedArtifactPills,
   defaultValue: true,
 );
 
@@ -1412,6 +1442,68 @@ final autoReconnectOpenHostsNotifierProvider = _booleanSettingsProvider(
   SettingKeys.autoReconnectOpenHosts,
   defaultValue: true,
 );
+
+/// Provider for grouping Home's Hosts tab by project.
+final homeGroupsByProjectNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.homeGroupsByProject,
+  defaultValue: false,
+);
+
+/// Notifier for a set of names saved as a JSON array.
+class NameSetSettingsNotifier extends _AsyncSettingsNotifier<Set<String>> {
+  /// Creates a notifier for the names saved under [_key].
+  NameSetSettingsNotifier(this._key);
+
+  final String _key;
+
+  @override
+  Set<String> get _defaultValue => const {};
+
+  @override
+  Set<String>? _tryLoadSync(SettingsService settings) =>
+      settings.isPreloaded ? _decode(settings.peekString(_key)) : null;
+
+  @override
+  Future<Set<String>> _loadValue(SettingsService settings) async =>
+      _decode(await settings.getString(_key));
+
+  static Set<String> _decode(String? value) {
+    if (value == null) return const {};
+    try {
+      final names = jsonDecode(value);
+      return names is List ? names.whereType<String>().toSet() : const {};
+    } on FormatException {
+      return const {};
+    }
+  }
+
+  /// Adds [name], or removes it when it is already in the set.
+  Future<void> toggle(String name) async {
+    // Changing the set before it loads would drop the saved names.
+    await initializedValue();
+    if (_isDisposed) return;
+    final names = {...state};
+    if (!names.remove(name)) names.add(name);
+    _setPersistedState(names);
+    if (names.isEmpty) {
+      await _settingsService.delete(_key);
+    } else {
+      await _settingsService.setString(_key, jsonEncode([...names]));
+    }
+  }
+}
+
+/// Provider for the projects pinned in Home's project view.
+final homePinnedProjectsNotifierProvider =
+    NotifierProvider<NameSetSettingsNotifier, Set<String>>(
+      () => NameSetSettingsNotifier(SettingKeys.homePinnedProjects),
+    );
+
+/// Provider for the projects collapsed in Home's project view.
+final homeCollapsedProjectsNotifierProvider =
+    NotifierProvider<NameSetSettingsNotifier, Set<String>>(
+      () => NameSetSettingsNotifier(SettingKeys.homeCollapsedProjects),
+    );
 
 /// User preference for covering the app window in the OS app switcher.
 enum AppSwitcherPrivacyCoverPreference {

@@ -6,6 +6,7 @@ import 'command_names.dart';
 import 'terminal_backend.dart';
 import 'terminal_program_status.dart';
 import 'terminal_progress.dart';
+import 'window_linked_artifact.dart';
 
 /// Field separator used for tmux format strings.
 ///
@@ -30,13 +31,49 @@ enum AgentSessionConfidence {
 @immutable
 class TmuxPaneContext {
   /// Creates a tmux pane context snapshot.
-  const TmuxPaneContext({this.currentPath, this.currentCommand});
+  const TmuxPaneContext({
+    this.currentPath,
+    this.currentCommand,
+    this.worktreePath,
+    this.worktreePaths = const [],
+  });
 
   /// The working directory of the active pane, if available.
   final String? currentPath;
 
   /// The foreground command in the active pane, if available.
   final String? currentCommand;
+
+  /// The primary active git worktree path reported for this window via
+  /// MonkeyMux MCP, if any.
+  final String? worktreePath;
+
+  /// All active git worktree paths reported for this window via MonkeyMux MCP,
+  /// ordered most recent first.
+  final List<String> worktreePaths;
+
+  /// Effective ordered worktree paths, falling back to [worktreePath] when
+  /// [worktreePaths] is empty.
+  List<String> get effectiveWorktreePaths => _effectiveWorktreePaths(
+    worktreePaths: worktreePaths,
+    worktreePath: worktreePath,
+  );
+}
+
+List<String> _effectiveWorktreePaths({
+  required List<String> worktreePaths,
+  required String? worktreePath,
+}) {
+  final out = <String>[];
+  for (final path in worktreePaths) {
+    if (path.trim().isNotEmpty && !out.contains(path)) {
+      out.add(path);
+    }
+  }
+  if (out.isEmpty && worktreePath != null && worktreePath.trim().isNotEmpty) {
+    out.add(worktreePath);
+  }
+  return out;
 }
 
 /// Desktop notification escape a multiplexer captured from a background
@@ -144,6 +181,30 @@ TmuxWindow? activeTmuxWindow(Iterable<TmuxWindow> windows) {
   return null;
 }
 
+/// An agent's assessment of the assignment, independent of turn activity.
+enum MuxTaskStatus {
+  /// Carrying out the assignment.
+  inProgress,
+
+  /// Monitoring work such as a review or merge.
+  watching,
+
+  /// A person has a decision or action to take.
+  needsInput,
+
+  /// The agent confirmed completion, merge and no remaining follow-up.
+  settled;
+
+  /// Unknown values from newer helpers leave the window in the normal list.
+  static MuxTaskStatus? fromWire(Object? value) => switch (value) {
+    'in_progress' => inProgress,
+    'watching' => watching,
+    'needs_input' => needsInput,
+    'settled' => settled,
+    _ => null,
+  };
+}
+
 /// Represents a single window within a tmux session.
 @immutable
 class TmuxWindow {
@@ -157,6 +218,8 @@ class TmuxWindow {
     this.panePid,
     this.currentCommand,
     this.currentPath,
+    this.worktreePath,
+    this.worktreePaths = const [],
     this.flags,
     this.bellSequence,
     this.paneTitle,
@@ -182,9 +245,12 @@ class TmuxWindow {
     this.terminalProgress,
     this.programStatus,
     this.programStatusReporter = false,
+    this.taskStatus,
+    this.settledAtEpochSeconds,
     int? idleSeconds,
     this.lastActivityEpochSeconds,
     this.pendingNotifications = const [],
+    this.linkedArtifacts = const [],
   }) : _snapshotIdleSeconds = idleSeconds;
 
   /// Parses a [TmuxWindow] from a tmux format string.
@@ -265,6 +331,21 @@ class TmuxWindow {
 
   /// The working directory of the active pane, if available.
   final String? currentPath;
+
+  /// The primary active git worktree path reported for this window via
+  /// MonkeyMux MCP, if any.
+  final String? worktreePath;
+
+  /// All active git worktree paths reported for this window via MonkeyMux MCP,
+  /// ordered most recent first.
+  final List<String> worktreePaths;
+
+  /// Effective ordered worktree paths, falling back to [worktreePath] when
+  /// [worktreePaths] is empty.
+  List<String> get effectiveWorktreePaths => _effectiveWorktreePaths(
+    worktreePaths: worktreePaths,
+    worktreePath: worktreePath,
+  );
 
   /// tmux window flags (`*` active, `-` last, `#` alert/bell, etc.).
   final String? flags;
@@ -371,6 +452,12 @@ class TmuxWindow {
   /// as work. Plain tmux snapshots leave this false.
   final bool programStatusReporter;
 
+  /// Task status explicitly reported by the agent in this window.
+  final MuxTaskStatus? taskStatus;
+
+  /// When the agent settled this task, in server time.
+  final int? settledAtEpochSeconds;
+
   /// Progress to draw for this window: work a program reported through OSC
   /// 7501, otherwise its OSC 9;4 progress.
   ///
@@ -391,6 +478,12 @@ class TmuxWindow {
   ///
   /// Only MonkeyMux reports these; plain tmux snapshots leave this empty.
   final List<MuxWindowNotification> pendingNotifications;
+
+  /// Durable external artifacts (such as pull requests, issues, CI runs,
+  /// previews, or documents) reported for this MonkeyMux window via MCP.
+  ///
+  /// Plain tmux snapshots and older MonkeyMux helpers leave this empty.
+  final List<WindowLinkedArtifact> linkedArtifacts;
 
   final int? _snapshotIdleSeconds;
 
@@ -454,6 +547,7 @@ class TmuxWindow {
     bool clearActiveAgentLaunchProfile = false,
     int? lastActivityEpochSeconds,
     bool clearLastActivityEpochSeconds = false,
+    List<WindowLinkedArtifact>? linkedArtifacts,
   }) => TmuxWindow(
     index: index ?? this.index,
     id: id,
@@ -463,6 +557,8 @@ class TmuxWindow {
     isPinned: isPinned ?? this.isPinned,
     currentCommand: currentCommand ?? this.currentCommand,
     currentPath: currentPath,
+    worktreePath: worktreePath,
+    worktreePaths: worktreePaths,
     flags: flags,
     bellSequence: bellSequence,
     paneTitle: paneTitle ?? this.paneTitle,
@@ -502,11 +598,14 @@ class TmuxWindow {
     terminalProgress: terminalProgress,
     programStatus: programStatus,
     programStatusReporter: programStatusReporter,
+    taskStatus: taskStatus,
+    settledAtEpochSeconds: settledAtEpochSeconds,
     idleSeconds: _snapshotIdleSeconds,
     lastActivityEpochSeconds: clearLastActivityEpochSeconds
         ? null
         : lastActivityEpochSeconds ?? this.lastActivityEpochSeconds,
     pendingNotifications: pendingNotifications,
+    linkedArtifacts: linkedArtifacts ?? this.linkedArtifacts,
   );
 
   /// A best-effort coding-agent session identifier found in tmux metadata.
@@ -832,6 +931,8 @@ class TmuxWindow {
           isPinned == other.isPinned &&
           currentCommand == other.currentCommand &&
           currentPath == other.currentPath &&
+          worktreePath == other.worktreePath &&
+          listEquals(worktreePaths, other.worktreePaths) &&
           flags == other.flags &&
           bellSequence == other.bellSequence &&
           paneTitle == other.paneTitle &&
@@ -860,9 +961,12 @@ class TmuxWindow {
           terminalProgress == other.terminalProgress &&
           programStatus == other.programStatus &&
           programStatusReporter == other.programStatusReporter &&
+          taskStatus == other.taskStatus &&
+          settledAtEpochSeconds == other.settledAtEpochSeconds &&
           lastActivityEpochSeconds == other.lastActivityEpochSeconds &&
           _snapshotIdleSeconds == other._snapshotIdleSeconds &&
-          listEquals(pendingNotifications, other.pendingNotifications);
+          listEquals(pendingNotifications, other.pendingNotifications) &&
+          listEquals(linkedArtifacts, other.linkedArtifacts);
 
   @override
   int get hashCode => Object.hashAll([
@@ -874,6 +978,8 @@ class TmuxWindow {
     isPinned,
     currentCommand,
     currentPath,
+    worktreePath,
+    Object.hashAll(worktreePaths),
     flags,
     bellSequence,
     paneTitle,
@@ -899,9 +1005,12 @@ class TmuxWindow {
     terminalProgress,
     programStatus,
     programStatusReporter,
+    taskStatus,
+    settledAtEpochSeconds,
     lastActivityEpochSeconds,
     _snapshotIdleSeconds,
     Object.hashAll(pendingNotifications),
+    Object.hashAll(linkedArtifacts),
   ]);
 }
 

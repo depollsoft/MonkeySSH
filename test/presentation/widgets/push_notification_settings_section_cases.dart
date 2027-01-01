@@ -99,6 +99,8 @@ Host _host(int id, String label) => Host(
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 Future<_FakeController> _pump(

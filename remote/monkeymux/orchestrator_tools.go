@@ -92,7 +92,12 @@ func (c *orchestratorClient) callTool(
 	tool string,
 	rawArgs json.RawMessage,
 ) orchestratorToolOutcome {
-	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
+	var taskToken string
+	if tool == "report_task_status" && c.bridgeID == "" {
+		taskToken = c.windowToken
+	}
+	taskInput, err := c.checkHomeOrchestrator(ctx, taskToken)
+	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
 	properties := orchestratorToolProperties(tool)
@@ -123,6 +128,8 @@ func (c *orchestratorClient) callTool(
 		return c.toolListAvailableAgents(ctx)
 	case "list_recent_sessions":
 		return c.toolListRecentSessions(ctx, rawArgs)
+	case "report_task_status":
+		return c.toolReportTaskStatus(ctx, rawArgs, taskInput)
 	case "list_windows":
 		return c.toolListWindows(ctx, rawArgs)
 	case "create_window":
@@ -135,6 +142,8 @@ func (c *orchestratorClient) callTool(
 		return c.toolSelectWindow(ctx, rawArgs)
 	case "rename_window":
 		return c.toolRenameWindow(ctx, rawArgs)
+	case "set_worktree":
+		return c.toolSetWorktree(ctx, rawArgs)
 	case "close_window":
 		return c.toolCloseWindow(ctx, rawArgs)
 	case "read_window":
@@ -151,6 +160,10 @@ func (c *orchestratorClient) callTool(
 		return c.toolWatchWindows(ctx, rawArgs)
 	case "notify_user":
 		return c.toolNotifyUser(ctx, rawArgs)
+	case "report_artifact":
+		return c.toolReportArtifact(ctx, rawArgs)
+	case "remove_artifact":
+		return c.toolRemoveArtifact(ctx, rawArgs)
 	default:
 		return orchestratorErrorOutcome("unknown tool %q", tool)
 	}
@@ -205,26 +218,26 @@ func (c *orchestratorClient) resolveTargetSession(requested string) (sessionName
 	return "", "", fmt.Errorf("multiple MonkeyMux workspaces are running (%s); pass the `workspace` parameter", strings.Join(names, ", "))
 }
 
-func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Context) error {
+// For a terminal task report, capture the input generation on the existing
+// policy check. Keep it local to this call because MCP calls can overlap.
+func (c *orchestratorClient) checkHomeOrchestrator(ctx context.Context, taskToken string) (uint64, error) {
 	if c.defaultSocket == "" && c.defaultSession == "" {
-		return orchestratorAccessForSocket("", osEnvironSlice())
+		return 0, orchestratorAccessForSocket("", osEnvironSlice())
 	}
 	_, socket, err := c.resolveTargetSession("")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if socket == "" {
-		return errors.New("MonkeyMux home workspace socket is unavailable")
+		return 0, errors.New("MonkeyMux home workspace socket is unavailable")
 	}
 	if err := orchestratorAccessForSocket(socket, osEnvironSlice()); err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := c.controlRoundTripSocket(ctx, socket, c.defaultSession, controlMessage{
-		Type: "orchestrator_status",
-	}); err != nil {
-		return err
-	}
-	return nil
+	resp, err := c.controlRoundTripSocket(ctx, socket, c.defaultSession, controlMessage{
+		Type: "orchestrator_status", WindowToken: taskToken,
+	})
+	return resp.TaskInput, err
 }
 
 func (c *orchestratorClient) controlRoundTrip(
@@ -387,6 +400,7 @@ type orchestratorAcpSummary struct {
 }
 
 type orchestratorWindowInfo struct {
+	TaskStatus         string                  `json:"taskStatus,omitempty"`
 	ID                 string                  `json:"id"`
 	Index              int                     `json:"index"`
 	Name               string                  `json:"name"`
@@ -398,6 +412,8 @@ type orchestratorWindowInfo struct {
 	StatusMessage      string                  `json:"statusMessage,omitempty"`
 	Progress           *int                    `json:"progress,omitempty"`
 	Cwd                string                  `json:"cwd,omitempty"`
+	WorktreePath       string                  `json:"worktreePath,omitempty"`
+	WorktreePaths      []string                `json:"worktreePaths,omitempty"`
 	CurrentCommand     string                  `json:"currentCommand,omitempty"`
 	PaneTitle          string                  `json:"paneTitle,omitempty"`
 	PanePid            int                     `json:"panePid,omitempty"`
@@ -408,6 +424,7 @@ type orchestratorWindowInfo struct {
 	LastActivityUnix   int64                   `json:"lastActivityUnix,omitempty"`
 	IdleSeconds        int64                   `json:"idleSeconds,omitempty"`
 	Notifications      []string                `json:"notifications,omitempty"`
+	LinkedArtifacts    []windowLinkedArtifact  `json:"linkedArtifacts,omitempty"`
 	Acp                *orchestratorAcpSummary `json:"acp,omitempty"`
 	Preview            string                  `json:"preview,omitempty"`
 }
@@ -549,6 +566,7 @@ func classifyOrchestratorWindowWithMeta(
 	notifications := decodeWindowNotifications(w.Notifications)
 
 	info := orchestratorWindowInfo{
+		TaskStatus:         w.TaskStatus,
 		ID:                 w.ID,
 		Index:              w.Index,
 		Name:               w.Name,
@@ -556,6 +574,8 @@ func classifyOrchestratorWindowWithMeta(
 		IsSelf:             callerWindowID != "" && w.ID == callerWindowID,
 		Kind:               kind,
 		Cwd:                w.CurrentPath,
+		WorktreePath:       w.WorktreePath,
+		WorktreePaths:      slices.Clone(w.WorktreePaths),
 		CurrentCommand:     w.CurrentCommand,
 		PaneTitle:          w.PaneTitle,
 		PanePid:            w.PanePid,
@@ -566,6 +586,7 @@ func classifyOrchestratorWindowWithMeta(
 		LastActivityUnix:   lastActivity,
 		IdleSeconds:        idleSeconds,
 		Notifications:      notifications,
+		LinkedArtifacts:    copyWindowLinkedArtifacts(w.LinkedArtifacts),
 	}
 
 	if w.NativeAcpBridgeID != "" {
@@ -900,7 +921,6 @@ func listAvailableOrchestratorAgents() []orchestratorAgentInfo {
 			}
 		}
 		acpProviderID, acpInstalled := isOrchestratorBuiltinAcpInstalled(tool)
-		native := orchestratorBuiltinAcpSpecs[tool]
 		supportsRecent := desc.sessions != nil && desc.sessions.recentSessionsProvider != nil
 		supportsResume := desc.launch.resumeArgument != "" || desc.launch.customResumeCommand != nil
 		supportsContinue := desc.launch.continueArgs != "" || desc.launch.relaunchContinueArg != ""
@@ -913,7 +933,7 @@ func listAvailableOrchestratorAgents() []orchestratorAgentInfo {
 			SupportsYolo:           desc.launch.permissionFlags != "" || desc.launch.yoloEnvKey != "",
 			AutoInjectsMCP:         desc.launch.wrappedLaunch,
 			SupportsNativeAcp:      acpProviderID != "",
-			SupportsNativeAcpYolo:  native.yoloFlag != "" || len(native.yoloEnv) != 0,
+			SupportsNativeAcpYolo:  acpProviderID != "",
 			AcpProviderID:          acpProviderID,
 			AcpInstalled:           acpInstalled,
 			SupportsResume:         supportsResume,
@@ -932,9 +952,35 @@ func buildOrchestratorAgentLaunch(
 	continueLast bool,
 	orchestratorMCP *bool,
 ) (command string, extraEnv []string, defaultName string, warnings []string, err error) {
+	return buildOrchestratorAgentLaunchWithReadOnly(
+		rawAgent,
+		agentArgs,
+		yolo,
+		false,
+		resumeSession,
+		continueLast,
+		orchestratorMCP,
+	)
+}
+
+func buildOrchestratorAgentLaunchWithReadOnly(
+	rawAgent string,
+	agentArgs []string,
+	yolo bool,
+	readOnly bool,
+	resumeSession string,
+	continueLast bool,
+	orchestratorMCP *bool,
+) (command string, extraEnv []string, defaultName string, warnings []string, err error) {
 	tool, ok := resolveOrchestratorAgentTool(rawAgent)
 	if !ok {
 		return "", nil, "", nil, fmt.Errorf("unknown coding agent %q; call list_available_agents to see supported agents", rawAgent)
+	}
+	if readOnly && yolo {
+		return "", nil, "", nil, errors.New("cannot combine `read_only: true` with `yolo: true`")
+	}
+	if readOnly && hasReadOnlyLaunchConflict(tool, agentArgs, nil) {
+		return "", nil, "", nil, fmt.Errorf("cannot pass permissive or writable `agent_args` for %q with `read_only: true`", tool)
 	}
 	resumeSession = strings.TrimSpace(resumeSession)
 	if resumeSession != "" && continueLast {
@@ -957,6 +1003,21 @@ func buildOrchestratorAgentLaunch(
 	}
 	if yolo && desc.launch.permissionFlags == "" && desc.launch.yoloEnvKey == "" {
 		warnings = append(warnings, fmt.Sprintf("agent %q has no CLI auto-approve flag; launched with default permissions", tool))
+	}
+	var readOnlyArgs []string
+	if readOnly {
+		switch tool {
+		case "claude":
+			if !isCommandLineReadOnlyForAgent(tool, "", agentArgs, nil) {
+				readOnlyArgs = []string{"--permission-mode", "plan"}
+			}
+		case "codex":
+			if !isCommandLineReadOnlyForAgent(tool, "", agentArgs, nil) {
+				readOnlyArgs = []string{"--sandbox", "read-only"}
+			}
+		default:
+			return "", nil, "", nil, fmt.Errorf("agent %q does not support enforced read-only permissions in terminal mode; use kind=\"acp\" for read-only launches", tool)
+		}
 	}
 	if (orchestratorMCP == nil || *orchestratorMCP) && !desc.launch.wrappedLaunch {
 		msg := fmt.Sprintf("terminal launch of %q does not auto-inject the monkeymux MCP server", tool)
@@ -998,7 +1059,7 @@ func buildOrchestratorAgentLaunch(
 	}
 	extraEnv = agentLaunchEnvironment(tool, yolo)
 	parts := []string{base}
-	for _, arg := range agentArgs {
+	for _, arg := range append(readOnlyArgs, agentArgs...) {
 		if strings.ContainsRune(arg, 0) {
 			return "", nil, "", nil, errors.New("agent_args must not contain NUL bytes")
 		}
@@ -1136,6 +1197,7 @@ type orchestratorLaunchRequest struct {
 	Agent           string
 	AgentArgs       []string
 	Yolo            bool
+	ReadOnly        bool
 	ResumeSession   string
 	ContinueLast    bool
 	Command         string
@@ -1151,6 +1213,8 @@ type preparedOrchestratorLaunch struct {
 	args              []string
 	envList           []string
 	expectedAgentTool string
+	agentYolo         bool
+	agentReadOnly     bool
 	warnings          []string
 }
 
@@ -1203,6 +1267,9 @@ func prepareOrchestratorLaunchSpec(req orchestratorLaunchRequest) (preparedOrche
 	if strings.TrimSpace(req.Agent) == "" && (strings.TrimSpace(req.ResumeSession) != "" || req.ContinueLast) {
 		return preparedOrchestratorLaunch{}, errors.New("`resume_session` and `continue_last` require `agent`")
 	}
+	if strings.TrimSpace(req.Agent) == "" && req.ReadOnly {
+		return preparedOrchestratorLaunch{}, errors.New("`read_only` requires `agent`")
+	}
 	if len(req.Prompt) > orchestratorMaxPromptTextBytes {
 		return preparedOrchestratorLaunch{}, errors.New("prompt exceeds size limit")
 	}
@@ -1215,10 +1282,11 @@ func prepareOrchestratorLaunchSpec(req orchestratorLaunchRequest) (preparedOrche
 	var extraEnv []string
 	if strings.TrimSpace(req.Agent) != "" {
 		var err error
-		spec.command, extraEnv, spec.expectedAgentTool, spec.warnings, err = buildOrchestratorAgentLaunch(
+		spec.command, extraEnv, spec.expectedAgentTool, spec.warnings, err = buildOrchestratorAgentLaunchWithReadOnly(
 			req.Agent,
 			req.AgentArgs,
 			req.Yolo,
+			req.ReadOnly,
 			req.ResumeSession,
 			req.ContinueLast,
 			req.OrchestratorMCP,
@@ -1226,6 +1294,8 @@ func prepareOrchestratorLaunchSpec(req orchestratorLaunchRequest) (preparedOrche
 		if err != nil {
 			return preparedOrchestratorLaunch{}, err
 		}
+		spec.agentYolo = req.Yolo
+		spec.agentReadOnly = req.ReadOnly
 		if spec.windowName == "" {
 			spec.windowName = spec.expectedAgentTool
 		}
@@ -1233,6 +1303,9 @@ func prepareOrchestratorLaunchSpec(req orchestratorLaunchRequest) (preparedOrche
 	envList, err := buildOrchestratorEnvList(req.Env, req.OrchestratorMCP, extraEnv)
 	if err != nil {
 		return preparedOrchestratorLaunch{}, err
+	}
+	if req.ReadOnly && spec.expectedAgentTool != "" && hasReadOnlyLaunchConflict(spec.expectedAgentTool, nil, envList) {
+		return preparedOrchestratorLaunch{}, fmt.Errorf("cannot pass permissive `env` for %q with `read_only: true`", spec.expectedAgentTool)
 	}
 	spec.envList = envList
 	return spec, nil
@@ -1260,11 +1333,13 @@ func (c *orchestratorClient) createSessionWithInitialWindow(
 	created, err = ensureServerCreateOnly(
 		session,
 		createWindowOptions{
-			name:    spec.windowName,
-			cwd:     cwd,
-			command: spec.command,
-			args:    spec.args,
-			env:     spec.envList,
+			name:          spec.windowName,
+			cwd:           cwd,
+			command:       spec.command,
+			args:          spec.args,
+			env:           spec.envList,
+			agentYolo:     spec.agentYolo,
+			agentReadOnly: spec.agentReadOnly,
 		},
 		width,
 		height,
@@ -1279,6 +1354,152 @@ func (c *orchestratorClient) createSessionWithInitialWindow(
 	return created, resolvedSession, windows, nil
 }
 
+func (c *orchestratorClient) callerParentPermissionPolicy(ctx context.Context) (string, bool, error) {
+	if c.bridgeID != "" {
+		meta, err := acpBridgeTranscriptWithRequest(ctx, c.bridgeID, acpOrchestratorTranscriptRequest{
+			MetadataOnly: true,
+			SessionScope: c.sessionScope,
+		})
+		if err != nil {
+			return "", false, fmt.Errorf("failed to resolve caller ACP session permissions: %w", err)
+		}
+		bridgePolicy := normalizeAcpPermissionPolicy(meta.Bridge.PermissionPolicy)
+		policy := effectiveOrchestratorPermissionPolicy(meta.Bridge.ProviderID, bridgePolicy, meta.Options)
+		return policy, policy == acpPermissionPolicyYolo, nil
+	}
+	if c.windowID == "" && c.windowToken == "" {
+		return acpPermissionPolicyAsk, false, nil
+	}
+	_, windows, callerID, err := c.fetchWindows(ctx, "")
+	if err != nil {
+		return "", false, fmt.Errorf("failed to resolve caller window permissions: %w", err)
+	}
+	if callerID == "" {
+		return "", false, errors.New("failed to resolve caller window for permission inheritance")
+	}
+	for _, w := range windows {
+		if w.ID != callerID {
+			continue
+		}
+		if w.NativeAcpBridgeID != "" {
+			meta, err := acpBridgeTranscriptWithRequest(ctx, w.NativeAcpBridgeID, acpOrchestratorTranscriptRequest{
+				MetadataOnly: true,
+				SessionScope: c.sessionScope,
+			})
+			if err != nil {
+				return "", false, fmt.Errorf("failed to resolve caller ACP session permissions: %w", err)
+			}
+			bridgePolicy := normalizeAcpPermissionPolicy(meta.Bridge.PermissionPolicy)
+			policy := effectiveOrchestratorPermissionPolicy(meta.Bridge.ProviderID, bridgePolicy, meta.Options)
+			return policy, policy == acpPermissionPolicyYolo, nil
+		}
+		if w.AgentReadOnly {
+			return acpPermissionPolicyReadOnly, false, nil
+		}
+		if w.AgentYolo {
+			return acpPermissionPolicyYolo, true, nil
+		}
+		if w.PanePid > 0 {
+			tool := firstNonEmptyString(w.AgentTool, agentToolFromCommandName(w.CurrentCommand))
+			if tool != "" {
+				argv := processCommandLine(w.PanePid)
+				if isCommandLineYoloForAgent(tool, "", argv, nil) {
+					return acpPermissionPolicyYolo, true, nil
+				}
+				if isCommandLineReadOnlyForAgent(tool, "", argv, nil) {
+					return acpPermissionPolicyReadOnly, false, nil
+				}
+			}
+		}
+		return acpPermissionPolicyAsk, false, nil
+	}
+	return "", false, errors.New("failed to resolve caller window for permission inheritance")
+}
+
+type orchestratorResolvedPermissions struct {
+	policy                   string
+	yolo                     bool
+	readOnly                 bool
+	readOnlyAutoApproveReads bool
+	orchestratorMCP          *bool
+}
+
+func (c *orchestratorClient) resolveChildLaunchPermissions(
+	ctx context.Context,
+	hasAgent bool,
+	isACP bool,
+	requestedYolo *bool,
+	requestedReadOnly *bool,
+	requestedOrchestratorMCP *bool,
+) (orchestratorResolvedPermissions, error) {
+	if requestedReadOnly != nil && *requestedReadOnly && requestedYolo != nil && *requestedYolo {
+		return orchestratorResolvedPermissions{}, errors.New("cannot combine `read_only: true` with `yolo: true`")
+	}
+	parentPolicy, parentYolo, err := c.callerParentPermissionPolicy(ctx)
+	if err != nil {
+		return orchestratorResolvedPermissions{}, err
+	}
+	if parentPolicy == acpPermissionPolicyReadOnly {
+		if !hasAgent {
+			return orchestratorResolvedPermissions{}, errors.New("cannot open a shell or arbitrary command window from a read-only session")
+		}
+		if requestedYolo != nil && *requestedYolo {
+			return orchestratorResolvedPermissions{}, errors.New("cannot enable `yolo` from a read-only session")
+		}
+		if requestedReadOnly != nil && !*requestedReadOnly {
+			return orchestratorResolvedPermissions{}, errors.New("cannot disable `read_only` from a read-only session")
+		}
+		orchMCP := requestedOrchestratorMCP
+		if orchMCP == nil {
+			disabled := false
+			orchMCP = &disabled
+		}
+		return orchestratorResolvedPermissions{
+			policy:          acpPermissionPolicyReadOnly,
+			readOnly:        true,
+			orchestratorMCP: orchMCP,
+		}, nil
+	}
+	if requestedReadOnly != nil && *requestedReadOnly {
+		if !hasAgent && !isACP {
+			return orchestratorResolvedPermissions{}, errors.New("`read_only` requires `agent`")
+		}
+		orchMCP := requestedOrchestratorMCP
+		if orchMCP == nil {
+			disabled := false
+			orchMCP = &disabled
+		}
+		allowReadAutoApprove := parentPolicy == acpPermissionPolicyYolo && (requestedYolo == nil || *requestedYolo)
+		return orchestratorResolvedPermissions{
+			policy:                   acpPermissionPolicyReadOnly,
+			readOnly:                 true,
+			readOnlyAutoApproveReads: allowReadAutoApprove,
+			orchestratorMCP:          orchMCP,
+		}, nil
+	}
+	if requestedYolo != nil {
+		policy := acpPermissionPolicyAsk
+		if *requestedYolo {
+			policy = acpPermissionPolicyYolo
+		}
+		return orchestratorResolvedPermissions{
+			policy:          policy,
+			yolo:            *requestedYolo,
+			orchestratorMCP: requestedOrchestratorMCP,
+		}, nil
+	}
+	if isACP || hasAgent {
+		return orchestratorResolvedPermissions{
+			policy:          parentPolicy,
+			yolo:            parentYolo,
+			orchestratorMCP: requestedOrchestratorMCP,
+		}, nil
+	}
+	return orchestratorResolvedPermissions{
+		orchestratorMCP: requestedOrchestratorMCP,
+	}, nil
+}
+
 func (c *orchestratorClient) toolCreateWorkspace(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
 		Workspace          string            `json:"workspace"`
@@ -1286,7 +1507,8 @@ func (c *orchestratorClient) toolCreateWorkspace(ctx context.Context, rawArgs js
 		Cwd                string            `json:"cwd"`
 		Agent              string            `json:"agent"`
 		AgentArgs          []string          `json:"agent_args"`
-		Yolo               bool              `json:"yolo"`
+		Yolo               *bool             `json:"yolo"`
+		ReadOnly           *bool             `json:"read_only"`
 		ResumeSession      string            `json:"resume_session"`
 		ContinueLast       bool              `json:"continue_last"`
 		Command            string            `json:"command"`
@@ -1301,20 +1523,32 @@ func (c *orchestratorClient) toolCreateWorkspace(ctx context.Context, rawArgs js
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
+	resolvedPerms, err := c.resolveChildLaunchPermissions(
+		ctx,
+		strings.TrimSpace(args.Agent) != "",
+		false,
+		args.Yolo,
+		args.ReadOnly,
+		args.OrchestratorMCP,
+	)
+	if err != nil {
+		return orchestratorErrorOutcome("%v", err)
+	}
 	session := strings.TrimSpace(args.Workspace)
 	spec, err := prepareOrchestratorLaunchSpec(orchestratorLaunchRequest{
 		Name:            args.Name,
 		Cwd:             args.Cwd,
 		Agent:           args.Agent,
 		AgentArgs:       args.AgentArgs,
-		Yolo:            args.Yolo,
+		Yolo:            resolvedPerms.yolo,
+		ReadOnly:        resolvedPerms.readOnly,
 		ResumeSession:   args.ResumeSession,
 		ContinueLast:    args.ContinueLast,
 		Command:         args.Command,
 		Args:            args.Args,
 		Env:             args.Env,
 		Prompt:          args.Prompt,
-		OrchestratorMCP: args.OrchestratorMCP,
+		OrchestratorMCP: resolvedPerms.orchestratorMCP,
 	})
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
@@ -1455,7 +1689,8 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 		Cwd                string                     `json:"cwd"`
 		Agent              string                     `json:"agent"`
 		AgentArgs          []string                   `json:"agent_args"`
-		Yolo               bool                       `json:"yolo"`
+		Yolo               *bool                      `json:"yolo"`
+		ReadOnly           *bool                      `json:"read_only"`
 		ResumeSession      string                     `json:"resume_session"`
 		ContinueLast       bool                       `json:"continue_last"`
 		Model              string                     `json:"model"`
@@ -1489,30 +1724,45 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 		background = *args.Background
 	}
 
+	resolvedPerms, err := c.resolveChildLaunchPermissions(
+		ctx,
+		strings.TrimSpace(args.Agent) != "",
+		kind == "acp",
+		args.Yolo,
+		args.ReadOnly,
+		args.OrchestratorMCP,
+	)
+	if err != nil {
+		return orchestratorErrorOutcome("%v", err)
+	}
+
 	targetWorkspace := strings.TrimSpace(args.Workspace)
 	if kind == "acp" {
 		return c.toolCreateNativeAcpWindow(ctx, createNativeAcpWindowArgs{
-			Workspace:       targetWorkspace,
-			CreateWorkspace: args.CreateWorkspace,
-			Name:            args.Name,
-			Cwd:             args.Cwd,
-			Agent:           args.Agent,
-			AgentArgs:       args.AgentArgs,
-			Yolo:            args.Yolo,
-			ResumeSession:   args.ResumeSession,
-			ContinueLast:    args.ContinueLast,
-			Model:           args.Model,
-			Mode:            args.Mode,
-			ThoughtLevel:    args.ThoughtLevel,
-			ConfigOptions:   args.ConfigOptions,
-			Command:         args.Command,
-			Args:            args.Args,
-			Env:             args.Env,
-			Cols:            args.Cols,
-			Rows:            args.Rows,
-			Prompt:          args.Prompt,
-			Background:      background,
-			OrchestratorMCP: args.OrchestratorMCP,
+			Workspace:                targetWorkspace,
+			CreateWorkspace:          args.CreateWorkspace,
+			Name:                     args.Name,
+			Cwd:                      args.Cwd,
+			Agent:                    args.Agent,
+			AgentArgs:                args.AgentArgs,
+			Yolo:                     resolvedPerms.yolo,
+			ReadOnly:                 resolvedPerms.readOnly,
+			PermissionPolicy:         resolvedPerms.policy,
+			ReadOnlyAutoApproveReads: resolvedPerms.readOnlyAutoApproveReads,
+			ResumeSession:            args.ResumeSession,
+			ContinueLast:             args.ContinueLast,
+			Model:                    args.Model,
+			Mode:                     args.Mode,
+			ThoughtLevel:             args.ThoughtLevel,
+			ConfigOptions:            args.ConfigOptions,
+			Command:                  args.Command,
+			Args:                     args.Args,
+			Env:                      args.Env,
+			Cols:                     args.Cols,
+			Rows:                     args.Rows,
+			Prompt:                   args.Prompt,
+			Background:               background,
+			OrchestratorMCP:          resolvedPerms.orchestratorMCP,
 		})
 	}
 
@@ -1525,14 +1775,15 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 		Cwd:             args.Cwd,
 		Agent:           args.Agent,
 		AgentArgs:       args.AgentArgs,
-		Yolo:            args.Yolo,
+		Yolo:            resolvedPerms.yolo,
+		ReadOnly:        resolvedPerms.readOnly,
 		ResumeSession:   args.ResumeSession,
 		ContinueLast:    args.ContinueLast,
 		Command:         args.Command,
 		Args:            args.Args,
 		Env:             args.Env,
 		Prompt:          args.Prompt,
-		OrchestratorMCP: args.OrchestratorMCP,
+		OrchestratorMCP: resolvedPerms.orchestratorMCP,
 	})
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
@@ -1580,13 +1831,15 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 		return orchestratorErrorOutcome("%v", err)
 	}
 	resp, err := c.controlRoundTrip(ctx, targetWorkspace, controlMessage{
-		Type:       "create_window",
-		Name:       spec.windowName,
-		Cwd:        cwd,
-		Command:    spec.command,
-		Args:       spec.args,
-		Env:        spec.envList,
-		Background: background,
+		Type:                "create_window",
+		Name:                spec.windowName,
+		Cwd:                 cwd,
+		Command:             spec.command,
+		Args:                spec.args,
+		Env:                 spec.envList,
+		StartInYoloMode:     spec.agentYolo,
+		StartInReadOnlyMode: spec.agentReadOnly,
+		Background:          background,
 	})
 	if err != nil {
 		return orchestratorErrorOutcome("failed to create window: %v", err)
@@ -1620,27 +1873,30 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 }
 
 type createNativeAcpWindowArgs struct {
-	Workspace       string
-	CreateWorkspace bool
-	Name            string
-	Cwd             string
-	Agent           string
-	AgentArgs       []string
-	Yolo            bool
-	ResumeSession   string
-	ContinueLast    bool
-	Model           string
-	Mode            string
-	ThoughtLevel    string
-	ConfigOptions   map[string]json.RawMessage
-	Command         string
-	Args            []string
-	Env             map[string]string
-	Cols            int
-	Rows            int
-	Prompt          string
-	Background      bool
-	OrchestratorMCP *bool
+	Workspace                string
+	CreateWorkspace          bool
+	Name                     string
+	Cwd                      string
+	Agent                    string
+	AgentArgs                []string
+	Yolo                     bool
+	ReadOnly                 bool
+	PermissionPolicy         string
+	ReadOnlyAutoApproveReads bool
+	ResumeSession            string
+	ContinueLast             bool
+	Model                    string
+	Mode                     string
+	ThoughtLevel             string
+	ConfigOptions            map[string]json.RawMessage
+	Command                  string
+	Args                     []string
+	Env                      map[string]string
+	Cols                     int
+	Rows                     int
+	Prompt                   string
+	Background               bool
+	OrchestratorMCP          *bool
 }
 
 func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args createNativeAcpWindowArgs) orchestratorToolOutcome {
@@ -1659,6 +1915,17 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 	if _, problem := parseHandoffTurnOptions(args.Model, args.ThoughtLevel, args.Mode, args.ConfigOptions, nil); problem != "" {
 		return orchestratorErrorOutcome("%s", problem)
 	}
+	if args.ReadOnly {
+		if tool, ok := resolveOrchestratorAgentTool(args.Agent); ok {
+			envList := make([]string, 0, len(args.Env))
+			for k, v := range args.Env {
+				envList = append(envList, k+"="+v)
+			}
+			if hasReadOnlyLaunchConflict(tool, args.AgentArgs, envList) {
+				return orchestratorErrorOutcome("cannot pass permissive or writable `agent_args`/`env` for %q with `read_only: true`", tool)
+			}
+		}
+	}
 	_, providerID, providerLabel, command, warnings, err := resolveOrchestratorBuiltinAcpLaunch(
 		args.Agent,
 		args.Yolo,
@@ -1671,6 +1938,9 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 
 	workspaceCreated := false
 	if args.CreateWorkspace && args.Workspace != "" {
+		if args.ReadOnly {
+			return orchestratorErrorOutcome("cannot use `create_workspace: true` with a read-only ACP launch because creating a new workspace starts a writable shell")
+		}
 		created, _, _, createErr := c.createSessionWithInitialWindow(
 			ctx,
 			args.Workspace,
@@ -1701,15 +1971,18 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 		windowName = providerLabel
 	}
 	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
-		Type:                  "start_acp_bridge",
-		NativeAcpDefaultStore: len(args.Env) == 0 && len(args.AgentArgs) == 0,
-		Name:                  windowName,
-		ProviderID:            providerID,
-		Provider:              providerLabel,
-		Command:               command,
-		Cwd:                   cwd,
-		Background:            args.Background,
-		WindowOrchestratorMcp: args.OrchestratorMCP,
+		Type:                     "start_acp_bridge",
+		NativeAcpDefaultStore:    len(args.Env) == 0 && len(args.AgentArgs) == 0,
+		Name:                     windowName,
+		ProviderID:               providerID,
+		Provider:                 providerLabel,
+		Command:                  command,
+		Cwd:                      cwd,
+		StartInYoloMode:          args.Yolo,
+		PermissionPolicy:         args.PermissionPolicy,
+		ReadOnlyAutoApproveReads: args.ReadOnlyAutoApproveReads,
+		Background:               args.Background,
+		WindowOrchestratorMcp:    args.OrchestratorMCP,
 	})
 	if err != nil {
 		return orchestratorErrorOutcome("failed to start native ACP window: %v", err)
@@ -1720,12 +1993,14 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 	}
 
 	initResp, initErr := acpBridgeInitSession(ctx, started.BridgeID, acpOrchestratorInitSessionRequest{
-		Cwd:             cwd,
-		ResumeSessionID: strings.TrimSpace(args.ResumeSession),
-		Model:           args.Model,
-		ThoughtLevel:    args.ThoughtLevel,
-		Mode:            args.Mode,
-		ConfigOptions:   args.ConfigOptions,
+		Cwd:                      cwd,
+		ResumeSessionID:          strings.TrimSpace(args.ResumeSession),
+		Model:                    args.Model,
+		ThoughtLevel:             args.ThoughtLevel,
+		Mode:                     args.Mode,
+		ConfigOptions:            args.ConfigOptions,
+		PermissionPolicy:         args.PermissionPolicy,
+		ReadOnlyAutoApproveReads: args.ReadOnlyAutoApproveReads,
 	})
 	if initErr != nil {
 		_, _ = c.controlRoundTrip(ctx, args.Workspace, controlMessage{
@@ -1980,6 +2255,105 @@ func (c *orchestratorClient) toolRenameWindow(ctx context.Context, rawArgs json.
 	return orchestratorJSONOutcome(map[string]any{
 		"workspace": resp.Session,
 		"window":    info,
+	})
+}
+
+func (c *orchestratorClient) toolSetWorktree(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
+	var args struct {
+		Workspace string  `json:"workspace"`
+		Window    string  `json:"window"`
+		Path      *string `json:"path"`
+		Action    string  `json:"action"`
+		Clear     bool    `json:"clear"`
+	}
+	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
+		return orchestratorErrorOutcome("invalid arguments")
+	}
+	hasPath := args.Path != nil && strings.TrimSpace(*args.Path) != ""
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	if args.Clear {
+		if action != "" && action != "clear" {
+			return orchestratorErrorOutcome("cannot combine `clear: true` with `action: %q`", args.Action)
+		}
+		if hasPath {
+			return orchestratorErrorOutcome("pass either `path` or `clear: true`, not both")
+		}
+		action = "clear"
+	}
+	switch action {
+	case "":
+		if args.Path == nil {
+			return orchestratorErrorOutcome("`path` or `clear: true` is required")
+		}
+		if hasPath {
+			action = "add"
+		} else {
+			action = "clear"
+		}
+	case "clear":
+		if hasPath {
+			return orchestratorErrorOutcome("`action: \"clear\"` cannot be combined with a non-empty `path`")
+		}
+	case "add", "replace", "remove":
+		if !hasPath {
+			return orchestratorErrorOutcome("`path` is required for `action: %q`", action)
+		}
+	default:
+		return orchestratorErrorOutcome("invalid `action` %q (expected add, replace, remove, or clear)", args.Action)
+	}
+	_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
+	if err != nil {
+		return orchestratorErrorOutcome("%v", err)
+	}
+	target := strings.TrimSpace(args.Window)
+	if target == "" && callerID != "" {
+		target = "self"
+	}
+	resolved, err := resolveWindowTarget(windows, callerID, target)
+	if err != nil {
+		return orchestratorErrorOutcome("%v", err)
+	}
+	worktreePath := ""
+	if action != "clear" {
+		fallbackCwd := firstNonEmptyString(resolved.CurrentPath, c.callerFallbackCwd(ctx, args.Workspace))
+		worktreePath, err = resolveWorktreePath(*args.Path, fallbackCwd, action != "remove")
+		if err != nil {
+			return orchestratorErrorOutcome("%v", err)
+		}
+	}
+	sessionScope := ""
+	if resolved.ID == callerID && c.bridgeID != "" && c.sessionScope != "" {
+		sessionScope = c.sessionScope
+	}
+	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
+		Type:           "set_window_worktree",
+		WindowID:       resolved.ID,
+		WorktreePath:   worktreePath,
+		WorktreeAction: action,
+		SessionScope:   sessionScope,
+	})
+	if err != nil {
+		return orchestratorErrorOutcome("failed to update window worktree: %v", err)
+	}
+	var info *orchestratorWindowInfo
+	reportedPath := resp.WorktreePath
+	reportedPaths := slices.Clone(resp.WorktreePaths)
+	if resp.Window != nil {
+		if reportedPath == "" && len(reportedPaths) == 0 && sessionScope == "" {
+			reportedPath = resp.Window.WorktreePath
+			reportedPaths = slices.Clone(resp.Window.WorktreePaths)
+		}
+		classified := classifyOrchestratorWindowLive(ctx, *resp.Window, callerID, orchestratorNow())
+		info = &classified
+	}
+	if reportedPaths == nil {
+		reportedPaths = []string{}
+	}
+	return orchestratorJSONOutcome(map[string]any{
+		"workspace":     resp.Session,
+		"worktreePath":  reportedPath,
+		"worktreePaths": reportedPaths,
+		"window":        info,
 	})
 }
 

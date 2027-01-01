@@ -27,6 +27,8 @@ const (
 
 	customInstructionsPromptHeader = "[MonkeySSH: MonkeyMux custom instructions for this workspace, not typed by the user.]"
 	customInstructionsPromptFooter = "[End MonkeyMux Custom Instructions]"
+
+	orchestratorWorktreeSystemPrompt = "When you create, enter, switch, or leave a git worktree outside this window's starting directory, call the `monkeymux` MCP `set_worktree` tool with the worktree path (or `action: \"remove\"` / `clear: true` when leaving) so MonkeySSH shows working-tree diffs from the right location."
 )
 
 type customInstructionSource struct {
@@ -39,10 +41,113 @@ type customInstructionSource struct {
 type customInstructionsBundle struct {
 	Sources  []customInstructionSource
 	Combined string
+	// Builtin holds MonkeyMux's built-in instruction suffix (such as
+	// set_worktree guidance) so CLI argument bounding reserves space for it
+	// rather than truncating it away behind long user instructions.
+	Builtin string
 }
 
 func (b customInstructionsBundle) HasInstructions() bool {
-	return len(b.Sources) > 0 && strings.TrimSpace(b.Combined) != ""
+	return strings.TrimSpace(b.Combined) != ""
+}
+
+// Many agents see the tool schema but never act on MCP initialize instructions.
+// Deliver this rule through their own instruction channel alongside any files.
+const taskStatusGuidance = "When your MonkeyMux workspace provides report_task_status, call it at the start of each assignment and whenever the task changes phase. " +
+	"Use in_progress before doing work, watching while waiting for a check or review, and needs_input immediately before asking the user to decide. " +
+	"If you verified that the whole assignment is complete and all changes actually merged, with no monitoring or action left for you or the user, " +
+	"make your final tool call report_task_status with status settled, complete true, merged true and no_follow_up true. " +
+	"An open PR, a queued merge, or an idle turn does not qualify. Only report your own work. " +
+	"If the tool is missing, unavailable or denied, continue the task normally."
+
+func (b customInstructionsBundle) withTaskStatus(env []string) customInstructionsBundle {
+	if !customInstructionsEnabled(env) || strings.Contains(b.Combined, taskStatusGuidance) {
+		return b
+	}
+	return b.withBuiltinInstruction("# MonkeyMux task status\n\n" + taskStatusGuidance)
+}
+
+// Many agents see an MCP tool schema without acting on initialize instructions.
+// Deliver this rule through their native instruction channel alongside any
+// custom instruction files when MonkeyMux MCP is enabled.
+const linkedArtifactOrderingGuidance = "Order artifacts thoughtfully with `pinned` and `placement` (`\"front\"`, `\"back\"`, or `\"keep\"`), because MonkeySSH shows the first few as quick-jump pills. " +
+	"Generally put newer artifacts first while keeping the pull request you are actively working on pinned first (`pinned: true`, the default for new open or draft PRs). " +
+	"Use good judgment: pass `pinned: false` for secondary or reference PRs, unpin an older PR when focus shifts, use `placement: \"back\"` for background context, and pin or promote a file or issue when that is what the user needs to open first. " +
+	"Merging or closing an artifact unpins it automatically."
+
+const linkedArtifactGuidance = "When your MonkeyMux workspace provides `report_artifact`, call it immediately after creating a pull request or issue with its canonical HTTPS URL, title, repository, number, and current status (`draft` or `open`). " +
+	"Call `report_artifact` again with the same URL when you observe a status change (`draft`, `open`, `merged`, or `closed`). " +
+	"Also report durable local files you create specifically for the user to inspect (such as specs, plans, reports, or generated images) with `kind: \"file\"` and `path`, not routine source edits. " +
+	linkedArtifactOrderingGuidance + " " +
+	"Do not report incidental links, repeat unchanged reports, or poll solely to refresh artifacts. Call `remove_artifact` if you reported an artifact in error."
+
+func (b customInstructionsBundle) withLinkedArtifacts(env []string) customInstructionsBundle {
+	if !customInstructionsEnabled(env) || strings.Contains(b.Combined, linkedArtifactGuidance) {
+		return b
+	}
+	return b.withBuiltinInstruction("# MonkeyMux linked artifacts\n\n" + linkedArtifactGuidance)
+}
+
+// Only a terminal launched with a MonkeyMux window token can report artifacts
+// for its own window.
+func (b customInstructionsBundle) withTerminalLinkedArtifacts(env []string) customInstructionsBundle {
+	token, _ := envLookupValue(env, orchestratorWindowTokenEnvVar)
+	if strings.TrimSpace(token) == "" {
+		return b
+	}
+	return b.withLinkedArtifacts(env)
+}
+
+// Only a terminal launched with a MonkeyMux window token can report task status
+// for its own window.
+func (b customInstructionsBundle) withTerminalTaskStatus(env []string) customInstructionsBundle {
+	token, _ := envLookupValue(env, orchestratorWindowTokenEnvVar)
+	if strings.TrimSpace(token) == "" {
+		return b
+	}
+	return b.withTaskStatus(env)
+}
+
+func (b customInstructionsBundle) userBody() string {
+	parts := make([]string, 0, len(b.Sources))
+	for _, s := range b.Sources {
+		if s.Scope == "builtin" {
+			continue
+		}
+		if trimmed := strings.TrimSpace(s.Content); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	if len(parts) == 0 && b.Builtin == "" {
+		return strings.TrimSpace(b.Combined)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func (b customInstructionsBundle) withBuiltinInstruction(text string) customInstructionsBundle {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return b
+	}
+	source := customInstructionSource{
+		Scope:       "builtin",
+		DisplayPath: "monkeymux",
+		Content:     trimmed,
+	}
+	sources := append(slices.Clone(b.Sources), source)
+	combined := trimmed
+	if strings.TrimSpace(b.Combined) != "" {
+		combined = strings.TrimSpace(b.Combined) + "\n\n" + trimmed
+	}
+	builtin := trimmed
+	if strings.TrimSpace(b.Builtin) != "" {
+		builtin = strings.TrimSpace(b.Builtin) + "\n\n" + trimmed
+	}
+	return customInstructionsBundle{
+		Sources:  sources,
+		Combined: combined,
+		Builtin:  builtin,
+	}
 }
 
 // customInstructionsEnabled reports whether automatic loading of
@@ -509,6 +614,58 @@ func boundCustomInstructionsCLIArg(raw, goos string, encode func(string) string)
 	return best
 }
 
+// boundCustomInstructionsCLIArgWithSuffix bounds body + reservedSuffix so that
+// when truncation is needed, body is trimmed while reservedSuffix stays intact.
+func boundCustomInstructionsCLIArgWithSuffix(body, reservedSuffix, goos string, encode func(string) string) string {
+	reservedSuffix = strings.TrimSpace(reservedSuffix)
+	if reservedSuffix == "" {
+		return boundCustomInstructionsCLIArg(body, goos, encode)
+	}
+	join := func(prefix string) string {
+		if strings.TrimSpace(prefix) == "" {
+			return reservedSuffix
+		}
+		return prefix + "\n\n" + reservedSuffix
+	}
+	full := join(body)
+	if encoded := encode(full); customInstructionsCLIArgFits(encoded, goos) {
+		return encoded
+	}
+	// If even the suffix alone does not fit, fall back to bounding it directly.
+	if !customInstructionsCLIArgFits(encode(reservedSuffix), goos) {
+		return boundCustomInstructionsCLIArg(full, goos, encode)
+	}
+	noticeAndSuffix := strings.TrimSpace(customInstructionsCLITruncationNotice) + "\n\n" + reservedSuffix
+	best := encode(reservedSuffix)
+	if candidate := encode(noticeAndSuffix); customInstructionsCLIArgFits(candidate, goos) {
+		best = candidate
+	}
+	lo, hi := 0, len(body)
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		prefix := trimUTF8Prefix(body, mid)
+		var candidate string
+		if prefix == "" {
+			candidate = noticeAndSuffix
+		} else {
+			candidate = prefix + customInstructionsCLITruncationNotice + "\n\n" + reservedSuffix
+		}
+		encoded := encode(candidate)
+		if customInstructionsCLIArgFits(encoded, goos) {
+			best = encoded
+			if trimmed := strings.TrimRight(prefix, " \t\r\n"); trimmed != "" {
+				if trimmedEncoded := encode(trimmed + customInstructionsCLITruncationNotice + "\n\n" + reservedSuffix); customInstructionsCLIArgFits(trimmedEncoded, goos) {
+					best = trimmedEncoded
+				}
+			}
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
 // claudeCustomInstructionsArgs returns CLI flags appending MonkeyMux custom
 // instructions to Claude Code's default system prompt.
 func claudeCustomInstructionsArgs(bundle customInstructionsBundle, args []string) []string {
@@ -519,7 +676,7 @@ func claudeCustomInstructionsArgsForOS(bundle customInstructionsBundle, args []s
 	if !bundle.HasInstructions() || isAgentNonInteractiveSubcommand("claude", args) {
 		return nil
 	}
-	bounded := boundCustomInstructionsCLIArg(bundle.Combined, goos, func(v string) string {
+	bounded := boundCustomInstructionsCLIArgWithSuffix(bundle.userBody(), bundle.Builtin, goos, func(v string) string {
 		return v
 	})
 	return []string{"--append-system-prompt", bounded}
@@ -1111,11 +1268,15 @@ func codexCustomInstructionsArgsForOS(bundle customInstructionsBundle, args, env
 		codexArgsOverrideDeveloperInstructions(args) {
 		return nil
 	}
-	combined := bundle.Combined
+	body := bundle.userBody()
 	if existing := readCodexConfigDeveloperInstructionsForOS(env, cwd, goos); existing != "" {
-		combined = existing + "\n\n" + combined
+		if body != "" {
+			body = existing + "\n\n" + body
+		} else {
+			body = existing
+		}
 	}
-	encoded := boundCustomInstructionsCLIArg(combined, goos, func(v string) string {
+	encoded := boundCustomInstructionsCLIArgWithSuffix(body, bundle.Builtin, goos, func(v string) string {
 		return "developer_instructions=" + quoteTOMLBasicString(v)
 	})
 	return []string{"-c", encoded}

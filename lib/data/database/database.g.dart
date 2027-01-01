@@ -2479,6 +2479,35 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
     ),
     defaultValue: const Constant(false),
   );
+  static const VerificationMeta _connectOnLaunchMeta = const VerificationMeta(
+    'connectOnLaunch',
+  );
+  @override
+  late final GeneratedColumn<bool> connectOnLaunch = GeneratedColumn<bool>(
+    'connect_on_launch',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("connect_on_launch" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
+  static const VerificationMeta _requirePostQuantumMeta =
+      const VerificationMeta('requirePostQuantum');
+  @override
+  late final GeneratedColumn<bool> requirePostQuantum = GeneratedColumn<bool>(
+    'require_post_quantum',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("require_post_quantum" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -2520,6 +2549,8 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
     notificationsMutedUntilMs,
     agentHandoff,
     agentOrchestrator,
+    connectOnLaunch,
+    requirePostQuantum,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -2842,6 +2873,24 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
         ),
       );
     }
+    if (data.containsKey('connect_on_launch')) {
+      context.handle(
+        _connectOnLaunchMeta,
+        connectOnLaunch.isAcceptableOrUnknown(
+          data['connect_on_launch']!,
+          _connectOnLaunchMeta,
+        ),
+      );
+    }
+    if (data.containsKey('require_post_quantum')) {
+      context.handle(
+        _requirePostQuantumMeta,
+        requirePostQuantum.isAcceptableOrUnknown(
+          data['require_post_quantum']!,
+          _requirePostQuantumMeta,
+        ),
+      );
+    }
     return context;
   }
 
@@ -3007,6 +3056,14 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
         DriftSqlType.bool,
         data['${effectivePrefix}agent_orchestrator'],
       )!,
+      connectOnLaunch: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}connect_on_launch'],
+      )!,
+      requirePostQuantum: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}require_post_quantum'],
+      )!,
     );
   }
 
@@ -3150,6 +3207,12 @@ class Host extends DataClass implements Insertable<Host> {
   /// Whether MonkeyMux on this host exposes workspace orchestrator MCP tools
   /// to agents running in its sessions.
   final bool agentOrchestrator;
+
+  /// Whether the app connects to this host by itself when it opens.
+  final bool connectOnLaunch;
+
+  /// Only connect with hybrid key exchange and hybrid host and login keys.
+  final bool requirePostQuantum;
   const Host({
     required this.id,
     required this.label,
@@ -3190,6 +3253,8 @@ class Host extends DataClass implements Insertable<Host> {
     this.notificationsMutedUntilMs,
     required this.agentHandoff,
     required this.agentOrchestrator,
+    required this.connectOnLaunch,
+    required this.requirePostQuantum,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -3281,6 +3346,8 @@ class Host extends DataClass implements Insertable<Host> {
     }
     map['agent_handoff'] = Variable<bool>(agentHandoff);
     map['agent_orchestrator'] = Variable<bool>(agentOrchestrator);
+    map['connect_on_launch'] = Variable<bool>(connectOnLaunch);
+    map['require_post_quantum'] = Variable<bool>(requirePostQuantum);
     return map;
   }
 
@@ -3366,6 +3433,8 @@ class Host extends DataClass implements Insertable<Host> {
           : Value(notificationsMutedUntilMs),
       agentHandoff: Value(agentHandoff),
       agentOrchestrator: Value(agentOrchestrator),
+      connectOnLaunch: Value(connectOnLaunch),
+      requirePostQuantum: Value(requirePostQuantum),
     );
   }
 
@@ -3440,6 +3509,8 @@ class Host extends DataClass implements Insertable<Host> {
       ),
       agentHandoff: serializer.fromJson<bool>(json['agentHandoff']),
       agentOrchestrator: serializer.fromJson<bool>(json['agentOrchestrator']),
+      connectOnLaunch: serializer.fromJson<bool>(json['connectOnLaunch']),
+      requirePostQuantum: serializer.fromJson<bool>(json['requirePostQuantum']),
     );
   }
   @override
@@ -3491,6 +3562,8 @@ class Host extends DataClass implements Insertable<Host> {
       ),
       'agentHandoff': serializer.toJson<bool>(agentHandoff),
       'agentOrchestrator': serializer.toJson<bool>(agentOrchestrator),
+      'connectOnLaunch': serializer.toJson<bool>(connectOnLaunch),
+      'requirePostQuantum': serializer.toJson<bool>(requirePostQuantum),
     };
   }
 
@@ -3534,6 +3607,8 @@ class Host extends DataClass implements Insertable<Host> {
     Value<int?> notificationsMutedUntilMs = const Value.absent(),
     bool? agentHandoff,
     bool? agentOrchestrator,
+    bool? connectOnLaunch,
+    bool? requirePostQuantum,
   }) => Host(
     id: id ?? this.id,
     label: label ?? this.label,
@@ -3604,6 +3679,8 @@ class Host extends DataClass implements Insertable<Host> {
         : this.notificationsMutedUntilMs,
     agentHandoff: agentHandoff ?? this.agentHandoff,
     agentOrchestrator: agentOrchestrator ?? this.agentOrchestrator,
+    connectOnLaunch: connectOnLaunch ?? this.connectOnLaunch,
+    requirePostQuantum: requirePostQuantum ?? this.requirePostQuantum,
   );
   Host copyWithCompanion(HostsCompanion data) {
     return Host(
@@ -3697,6 +3774,12 @@ class Host extends DataClass implements Insertable<Host> {
       agentOrchestrator: data.agentOrchestrator.present
           ? data.agentOrchestrator.value
           : this.agentOrchestrator,
+      connectOnLaunch: data.connectOnLaunch.present
+          ? data.connectOnLaunch.value
+          : this.connectOnLaunch,
+      requirePostQuantum: data.requirePostQuantum.present
+          ? data.requirePostQuantum.value
+          : this.requirePostQuantum,
     );
   }
 
@@ -3743,7 +3826,9 @@ class Host extends DataClass implements Insertable<Host> {
           ..write('pushWhenClosed: $pushWhenClosed, ')
           ..write('notificationsMutedUntilMs: $notificationsMutedUntilMs, ')
           ..write('agentHandoff: $agentHandoff, ')
-          ..write('agentOrchestrator: $agentOrchestrator')
+          ..write('agentOrchestrator: $agentOrchestrator, ')
+          ..write('connectOnLaunch: $connectOnLaunch, ')
+          ..write('requirePostQuantum: $requirePostQuantum')
           ..write(')'))
         .toString();
   }
@@ -3789,6 +3874,8 @@ class Host extends DataClass implements Insertable<Host> {
     notificationsMutedUntilMs,
     agentHandoff,
     agentOrchestrator,
+    connectOnLaunch,
+    requirePostQuantum,
   ]);
   @override
   bool operator ==(Object other) =>
@@ -3833,7 +3920,9 @@ class Host extends DataClass implements Insertable<Host> {
           other.pushWhenClosed == this.pushWhenClosed &&
           other.notificationsMutedUntilMs == this.notificationsMutedUntilMs &&
           other.agentHandoff == this.agentHandoff &&
-          other.agentOrchestrator == this.agentOrchestrator);
+          other.agentOrchestrator == this.agentOrchestrator &&
+          other.connectOnLaunch == this.connectOnLaunch &&
+          other.requirePostQuantum == this.requirePostQuantum);
 }
 
 class HostsCompanion extends UpdateCompanion<Host> {
@@ -3876,6 +3965,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
   final Value<int?> notificationsMutedUntilMs;
   final Value<bool> agentHandoff;
   final Value<bool> agentOrchestrator;
+  final Value<bool> connectOnLaunch;
+  final Value<bool> requirePostQuantum;
   const HostsCompanion({
     this.id = const Value.absent(),
     this.label = const Value.absent(),
@@ -3916,6 +4007,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
     this.notificationsMutedUntilMs = const Value.absent(),
     this.agentHandoff = const Value.absent(),
     this.agentOrchestrator = const Value.absent(),
+    this.connectOnLaunch = const Value.absent(),
+    this.requirePostQuantum = const Value.absent(),
   });
   HostsCompanion.insert({
     this.id = const Value.absent(),
@@ -3957,6 +4050,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
     this.notificationsMutedUntilMs = const Value.absent(),
     this.agentHandoff = const Value.absent(),
     this.agentOrchestrator = const Value.absent(),
+    this.connectOnLaunch = const Value.absent(),
+    this.requirePostQuantum = const Value.absent(),
   }) : label = Value(label),
        hostname = Value(hostname),
        username = Value(username);
@@ -4000,6 +4095,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
     Expression<int>? notificationsMutedUntilMs,
     Expression<bool>? agentHandoff,
     Expression<bool>? agentOrchestrator,
+    Expression<bool>? connectOnLaunch,
+    Expression<bool>? requirePostQuantum,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
@@ -4054,6 +4151,9 @@ class HostsCompanion extends UpdateCompanion<Host> {
         'notifications_muted_until_ms': notificationsMutedUntilMs,
       if (agentHandoff != null) 'agent_handoff': agentHandoff,
       if (agentOrchestrator != null) 'agent_orchestrator': agentOrchestrator,
+      if (connectOnLaunch != null) 'connect_on_launch': connectOnLaunch,
+      if (requirePostQuantum != null)
+        'require_post_quantum': requirePostQuantum,
     });
   }
 
@@ -4097,6 +4197,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
     Value<int?>? notificationsMutedUntilMs,
     Value<bool>? agentHandoff,
     Value<bool>? agentOrchestrator,
+    Value<bool>? connectOnLaunch,
+    Value<bool>? requirePostQuantum,
   }) {
     return HostsCompanion(
       id: id ?? this.id,
@@ -4142,6 +4244,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
           notificationsMutedUntilMs ?? this.notificationsMutedUntilMs,
       agentHandoff: agentHandoff ?? this.agentHandoff,
       agentOrchestrator: agentOrchestrator ?? this.agentOrchestrator,
+      connectOnLaunch: connectOnLaunch ?? this.connectOnLaunch,
+      requirePostQuantum: requirePostQuantum ?? this.requirePostQuantum,
     );
   }
 
@@ -4283,6 +4387,12 @@ class HostsCompanion extends UpdateCompanion<Host> {
     if (agentOrchestrator.present) {
       map['agent_orchestrator'] = Variable<bool>(agentOrchestrator.value);
     }
+    if (connectOnLaunch.present) {
+      map['connect_on_launch'] = Variable<bool>(connectOnLaunch.value);
+    }
+    if (requirePostQuantum.present) {
+      map['require_post_quantum'] = Variable<bool>(requirePostQuantum.value);
+    }
     return map;
   }
 
@@ -4329,7 +4439,9 @@ class HostsCompanion extends UpdateCompanion<Host> {
           ..write('pushWhenClosed: $pushWhenClosed, ')
           ..write('notificationsMutedUntilMs: $notificationsMutedUntilMs, ')
           ..write('agentHandoff: $agentHandoff, ')
-          ..write('agentOrchestrator: $agentOrchestrator')
+          ..write('agentOrchestrator: $agentOrchestrator, ')
+          ..write('connectOnLaunch: $connectOnLaunch, ')
+          ..write('requirePostQuantum: $requirePostQuantum')
           ..write(')'))
         .toString();
   }
@@ -7452,6 +7564,8 @@ typedef $$HostsTableCreateCompanionBuilder = HostsCompanion Function({
   Value<int?> notificationsMutedUntilMs,
   Value<bool> agentHandoff,
   Value<bool> agentOrchestrator,
+  Value<bool> connectOnLaunch,
+  Value<bool> requirePostQuantum,
 });
 typedef $$HostsTableUpdateCompanionBuilder = HostsCompanion Function({
   Value<int> id,
@@ -7493,6 +7607,8 @@ typedef $$HostsTableUpdateCompanionBuilder = HostsCompanion Function({
   Value<int?> notificationsMutedUntilMs,
   Value<bool> agentHandoff,
   Value<bool> agentOrchestrator,
+  Value<bool> connectOnLaunch,
+  Value<bool> requirePostQuantum,
 });
 
 final class $$HostsTableReferences
@@ -7768,6 +7884,16 @@ class $$HostsTableFilterComposer extends Composer<_$AppDatabase, $HostsTable> {
 
   ColumnFilters<bool> get agentOrchestrator => $composableBuilder(
     column: $table.agentOrchestrator,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get connectOnLaunch => $composableBuilder(
+    column: $table.connectOnLaunch,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get requirePostQuantum => $composableBuilder(
+    column: $table.requirePostQuantum,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -8074,6 +8200,16 @@ class $$HostsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<bool> get connectOnLaunch => $composableBuilder(
+    column: $table.connectOnLaunch,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<bool> get requirePostQuantum => $composableBuilder(
+    column: $table.requirePostQuantum,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   $$SshKeysTableOrderingComposer get keyId {
     final $$SshKeysTableOrderingComposer composer = $composerBuilder(
       composer: this,
@@ -8328,6 +8464,16 @@ class $$HostsTableAnnotationComposer
     builder: (column) => column,
   );
 
+  GeneratedColumn<bool> get connectOnLaunch => $composableBuilder(
+    column: $table.connectOnLaunch,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<bool> get requirePostQuantum => $composableBuilder(
+    column: $table.requirePostQuantum,
+    builder: (column) => column,
+  );
+
   $$SshKeysTableAnnotationComposer get keyId {
     final $$SshKeysTableAnnotationComposer composer = $composerBuilder(
       composer: this,
@@ -8520,6 +8666,8 @@ class $$HostsTableTableManager
                 Value<int?> notificationsMutedUntilMs = const Value.absent(),
                 Value<bool> agentHandoff = const Value.absent(),
                 Value<bool> agentOrchestrator = const Value.absent(),
+                Value<bool> connectOnLaunch = const Value.absent(),
+                Value<bool> requirePostQuantum = const Value.absent(),
               }) => HostsCompanion(
                 id: id,
                 label: label,
@@ -8561,6 +8709,8 @@ class $$HostsTableTableManager
                 notificationsMutedUntilMs: notificationsMutedUntilMs,
                 agentHandoff: agentHandoff,
                 agentOrchestrator: agentOrchestrator,
+                connectOnLaunch: connectOnLaunch,
+                requirePostQuantum: requirePostQuantum,
               ),
           createCompanionCallback:
               ({
@@ -8604,6 +8754,8 @@ class $$HostsTableTableManager
                 Value<int?> notificationsMutedUntilMs = const Value.absent(),
                 Value<bool> agentHandoff = const Value.absent(),
                 Value<bool> agentOrchestrator = const Value.absent(),
+                Value<bool> connectOnLaunch = const Value.absent(),
+                Value<bool> requirePostQuantum = const Value.absent(),
               }) => HostsCompanion.insert(
                 id: id,
                 label: label,
@@ -8645,6 +8797,8 @@ class $$HostsTableTableManager
                 notificationsMutedUntilMs: notificationsMutedUntilMs,
                 agentHandoff: agentHandoff,
                 agentOrchestrator: agentOrchestrator,
+                connectOnLaunch: connectOnLaunch,
+                requirePostQuantum: requirePostQuantum,
               ),
           withReferenceMapper: (p0) => p0
               .map(

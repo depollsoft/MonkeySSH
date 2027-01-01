@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
@@ -83,6 +84,8 @@ Host _testHost({
   pushWhenClosed: true,
   agentHandoff: false,
   agentOrchestrator: false,
+  connectOnLaunch: false,
+  requirePostQuantum: false,
 );
 
 Snippet _testSnippet({
@@ -391,6 +394,66 @@ void main() {
   });
 
   group('HostEditScreen', () {
+    group('editing a missing host', () {
+      late HostEditFixture fixture;
+      late HostRepository repository;
+
+      setUp(() {
+        fixture = HostEditFixture(
+          host: _testHost(
+            id: 1,
+            label: 'Original',
+            autoConnectRequiresConfirmation: false,
+          ),
+        );
+        repository = HostRepository(
+          fixture.database,
+          fixture.encryptionService,
+        );
+      });
+
+      testWidgets('a stale edit link never offers a blank form', (
+        tester,
+      ) async {
+        await fixture.pump(tester, hostRepository: repository);
+
+        expect(find.textContaining('no longer exists'), findsOneWidget);
+        expect(find.byKey(const Key('host-label-field')), findsNothing);
+        expect(
+          find.byKey(const Key('host-save-button'), skipOffstage: false),
+          findsNothing,
+        );
+        await tester.pageBack();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.byType(HostEditScreen), findsNothing);
+      });
+
+      testWidgets('deletion during an edit keeps the unsaved draft', (
+        tester,
+      ) async {
+        final db = fixture.database;
+        await db.into(db.hosts).insert(fixture.host);
+        await fixture.pump(tester, hostRepository: repository);
+        expect(find.text('Original'), findsOneWidget);
+        await tester.enterText(
+          find.byKey(const Key('host-label-field')),
+          'Edited',
+        );
+        expect(await db.delete(db.hosts).go(), 1);
+        await _tapBottomSave(tester);
+
+        expect(find.textContaining('no longer exists'), findsOneWidget);
+        expect(find.text('Host updated'), findsNothing);
+        expect(find.text('Edited', skipOffstage: false), findsOneWidget);
+        expect(await repository.getAll(), isEmpty);
+        await tester.pageBack();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('Discard changes?'), findsOneWidget);
+      });
+    });
+
     testWidgets(
       'scrolls to the first base field and summarizes validation errors',
       (tester) async {
@@ -506,6 +569,52 @@ void main() {
         },
       );
     }
+
+    testWidgets('post-quantum SSH is opt-in and saved with the host', (
+      tester,
+    ) async {
+      final harness = await _pumpHostCreateScreen(tester);
+      await _fillRequiredHostFields(tester);
+      final toggle = find.byKey(const Key('host-require-pq-switch'));
+      await tester.scrollUntilVisible(
+        toggle,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+      await tester.tap(toggle);
+      await tester.pump();
+      expect(
+        find.textContaining('keyboard-interactive login are off'),
+        findsOneWidget,
+      );
+      await _tapBottomSave(tester);
+      expect(
+        harness.hostRepository.insertedHost!.requirePostQuantum.value,
+        isTrue,
+      );
+    });
+
+    testWidgets('saves connect when the app opens', (tester) async {
+      final harness = await _pumpHostCreateScreen(tester);
+      await _fillRequiredHostFields(tester);
+      final switchFinder = find.byKey(
+        const Key('host-connect-on-launch-switch'),
+      );
+      await tester.scrollUntilVisible(
+        switchFinder,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(switchFinder);
+      await tester.pump();
+      await _tapBottomSave(tester);
+
+      expect(
+        harness.hostRepository.insertedHost!.connectOnLaunch.value,
+        isTrue,
+      );
+    });
 
     testWidgets('saves automatic forwarding and a custom proxy domain', (
       tester,

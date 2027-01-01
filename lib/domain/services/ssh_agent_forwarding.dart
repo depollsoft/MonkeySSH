@@ -10,6 +10,7 @@ import 'package:pointycastle/export.dart' as pc;
 
 import '../../data/database/database.dart';
 import 'diagnostics_log_service.dart';
+import 'ssh_security.dart';
 import 'ssh_wire.dart';
 import 'user_engagement.dart';
 
@@ -174,6 +175,7 @@ typedef SshAgentForwardingClientFactory = SSHClient Function(
   SSHUserInfoRequestHandler? onUserInfoRequest,
   List<SSHKeyPair>? identities,
   Duration? keepAliveInterval,
+  bool requirePostQuantum,
 });
 
 /// Builds the agent forwarding handler for [host], or returns null to leave
@@ -191,24 +193,31 @@ Duration Function()? sshKeepAliveIntervalNow(Duration? interval) =>
           ? interval * 2
           : interval;
 
-/// Default [SshAgentForwardingClientFactory].
+/// Common SSH client factory. Only forwarding connections pass [agentHandler].
 ///
 /// The vendored dartssh2 sends the agent request without waiting for a reply,
 /// as `ssh(1)` does, because OpenSSH's sshd refuses every agent request after
 /// the first on a connection while still giving later sessions
 /// `SSH_AUTH_SOCK`.
-SSHClient createAgentForwardingSshClient(
+SSHClient createSshClient(
   SSHSocket socket, {
   required String username,
-  required SSHAgentHandler agentHandler,
+  SSHAgentHandler? agentHandler,
   SSHHostkeyVerifyHandler? onVerifyHostKey,
   SSHPasswordRequestHandler? onPasswordRequest,
   SSHUserInfoRequestHandler? onUserInfoRequest,
   List<SSHKeyPair>? identities,
   Duration? keepAliveInterval,
+  bool requirePostQuantum = false,
 }) => SSHClient(
   socket,
   username: username,
+  algorithms: requirePostQuantum
+      ? postQuantumAlgorithms
+      : const SSHAlgorithms(),
+  preferredAuthMethods: requirePostQuantum
+      ? const [SSHAuthMethod.publicKey]
+      : null,
   onVerifyHostKey: onVerifyHostKey,
   onPasswordRequest: onPasswordRequest,
   onUserInfoRequest: onUserInfoRequest,
@@ -669,7 +678,7 @@ class SshAgentForwarding implements SSHAgentHandler {
     int flags,
   ) async {
     if (key.keyType != 'ssh-rsa') {
-      return key.identity.sign(data);
+      return key.identity.signForAuthentication(data);
     }
     final algorithm = _rsaAlgorithmForFlags(flags);
     final privateKey = _rsaPrivateKeyOf(key.identity);

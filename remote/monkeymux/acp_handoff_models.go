@@ -810,6 +810,17 @@ func (s *handoffBridgeState) observeHandoffSessionUpdate(task *handoffTask, para
 		task.observedConfigRaw = slices.Clone(notification.Update.ConfigOptions)
 		task.observedConfigSeq++
 		task.sessionOpts.mergeConfigOptions(notification.Update.ConfigOptions)
+		// Both APIs represent one Antigravity mode. Give them a common
+		// sequence so a stale notification cannot confirm a later call.
+		if task.agent.ProviderID == "builtin:antigravity-acp" {
+			if mode, _, _, ok := findHandoffConfigOptionCurrent(notification.Update.ConfigOptions, "mode"); ok && mode != "" {
+				task.observedMode = mode
+				task.observedModeSeq++
+				if task.sessionOpts.hasLegacyModes {
+					task.sessionOpts.legacyMode = mode
+				}
+			}
+		}
 		after := task.currentModelLabelLocked()
 		changed := after != before && task.childSession != ""
 		wakeLocked()
@@ -1065,6 +1076,53 @@ func (s *handoffBridgeState) applyHandoffThoughtLevelOption(
 		"thought_level", spec, targetID, beforeConfigSeq, 0)
 }
 
+func (t *handoffTask) effectivePermissionPolicyLocked() string {
+	if t.readOnlyOverride {
+		return acpPermissionPolicyReadOnly
+	}
+	policy := normalizeAcpPermissionPolicy(t.permissionPolicy)
+	if policy == acpPermissionPolicyReadOnly {
+		return acpPermissionPolicyReadOnly
+	}
+	if t.requireApprovalOverride {
+		return acpPermissionPolicyAsk
+	}
+	if policy != "" {
+		return policy
+	}
+	if t.launchedAutoApprove {
+		return acpPermissionPolicyYolo
+	}
+	return acpPermissionPolicyAsk
+}
+
+func (t *handoffTask) recordAppliedPermissionPolicyLocked(policy string) {
+	policy = normalizeAcpPermissionPolicy(policy)
+	if policy == "" {
+		return
+	}
+	if acpPermissionPolicyRank(policy) > acpPermissionPolicyRank(t.maxAppliedPolicy) {
+		t.maxAppliedPolicy = policy
+	}
+}
+
+// recordedHandoffAppliedPolicy caps an already-validated safe option's
+// recorded policy to readOnly when applied under a readOnly policy (for
+// example selecting mode "plan" or approval_policy "on-request", which
+// classify as "ask" for general inference yet are valid read-only choices).
+// Genuinely permissive choices (autoAcceptEdits, yolo) are never reduced.
+func recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy string) string {
+	requestedPolicy = normalizeAcpPermissionPolicy(requestedPolicy)
+	if requestedPolicy == "" {
+		return ""
+	}
+	if normalizeAcpPermissionPolicy(allowedPolicy) == acpPermissionPolicyReadOnly &&
+		acpPermissionPolicyRank(requestedPolicy) <= acpPermissionPolicyRank(acpPermissionPolicyAsk) {
+		return acpPermissionPolicyReadOnly
+	}
+	return requestedPolicy
+}
+
 func (s *handoffBridgeState) applyHandoffModeOption(
 	ctx context.Context,
 	task *handoffTask,
@@ -1078,19 +1136,49 @@ func (s *handoffBridgeState) applyHandoffModeOption(
 	spec := task.sessionOpts.modeSpec()
 	beforeConfigSeq := task.observedConfigSeq
 	beforeModeSeq := task.observedModeSeq
+	allowedPolicy := task.effectivePermissionPolicyLocked()
 	s.mu.Unlock()
 
 	targetID, problem := resolveHandoffSelectOption(label, "mode", "modes", spec.options, wanted)
 	if problem != "" {
 		return problem
 	}
+	if handoffModeValueExceedsPolicy(task.agent.ProviderID, spec, targetID, allowedPolicy) {
+		return fmt.Sprintf("Cannot switch %s to mode %q because it exceeds the task's permission policy.",
+			label, handoffClip(targetID, handoffMaxModelLabelClip))
+	}
+	requestedPolicy := classifyHandoffPermissionModeValue(task.agent.ProviderID, spec, targetID)
+	if requestedPolicy == "" && len(spec.options) == 0 {
+		requestedPolicy = classifyHandoffPermissionChoice(targetID, "", false, true)
+	}
 	if targetID == spec.current {
 		return ""
+	}
+	if recorded := recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy); recorded != "" {
+		// Record the in-flight grant before sending the RPC so a concurrent
+		// parent permission downgrade stops this child even if the RPC lands.
+		s.mu.Lock()
+		task.recordAppliedPermissionPolicyLocked(recorded)
+		s.mu.Unlock()
 	}
 	if spec.optionID != "" {
 		return s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
 			"mode", spec, targetID, beforeConfigSeq, beforeModeSeq)
 	}
+	return s.applyHandoffLegacyModeDirect(ctx, task, child, label, session, isV2, spec, targetID, beforeModeSeq)
+}
+
+func (s *handoffBridgeState) applyHandoffLegacyModeDirect(
+	ctx context.Context,
+	task *handoffTask,
+	child *acpBridge,
+	label string,
+	session string,
+	isV2 bool,
+	spec handoffSelectSpec,
+	targetID string,
+	beforeModeSeq uint64,
+) string {
 	if isV2 && !spec.hasLegacy {
 		return fmt.Sprintf("%s does not support selecting a mode.", label)
 	}
@@ -1116,14 +1204,17 @@ func (s *handoffBridgeState) applyHandoffModeOption(
 			reported = val.(string)
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if task.agent.ProviderID == "builtin:antigravity-acp" && task.observedModeSeq > beforeModeSeq {
+		reported = task.observedMode
+	}
 	if problem := verifyHandoffSelectApplied(label, "mode", targetID, reported, spec); problem != "" {
 		return problem
 	}
-	s.mu.Lock()
 	if task.sessionOpts.hasLegacyModes {
 		task.sessionOpts.legacyMode = cmp.Or(reported, targetID)
 	}
-	s.mu.Unlock()
 	return ""
 }
 
@@ -1148,6 +1239,13 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 	if isV2 {
 		params["type"] = "id"
 	}
+	antigravityMode := task.agent.ProviderID == "builtin:antigravity-acp" && spec.optionID == "mode"
+	if antigravityMode {
+		s.mu.Lock()
+		beforeLegacySeq = task.observedModeSeq
+		beforeConfigSeq = task.observedConfigSeq
+		s.mu.Unlock()
+	}
 	raw, err := child.hostRequest(ctx, "session/set_config_option", params)
 	if err != nil {
 		return handoffOptionSwitchProblem(label, kindSingular, targetID, err)
@@ -1157,9 +1255,11 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 		ConfigOptions []json.RawMessage `json:"configOptions"`
 	}
 	if json.Unmarshal(raw, &answer) == nil && len(answer.ConfigOptions) > 0 {
-		s.mu.Lock()
-		task.sessionOpts.mergeConfigOptions(answer.ConfigOptions)
-		s.mu.Unlock()
+		if !antigravityMode {
+			s.mu.Lock()
+			task.sessionOpts.mergeConfigOptions(answer.ConfigOptions)
+			s.mu.Unlock()
+		}
 		if strVal, _, isBool, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, spec.optionID); ok && !isBool {
 			reported = strings.TrimSpace(strVal)
 		} else if kindSingular == "model" {
@@ -1172,6 +1272,9 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 	}
 	if reported == "" {
 		val, ok, waitErr := s.waitObservedUpdate(ctx, task, func() (bool, any) {
+			if antigravityMode {
+				return task.observedModeSeq > beforeLegacySeq && task.observedMode != "", task.observedMode
+			}
 			if task.observedConfigSeq > beforeConfigSeq {
 				if strVal, _, isBool, found := findHandoffConfigOptionCurrent(task.observedConfigRaw, spec.optionID); found && !isBool && strings.TrimSpace(strVal) != "" {
 					return true, strings.TrimSpace(strVal)
@@ -1192,12 +1295,24 @@ func (s *handoffBridgeState) applyHandoffSelectConfigOption(
 			reported = val.(string)
 		}
 	}
+	// Read the last live report and commit the result under the same
+	// lock. A partial or superseded reply must not erase the selector.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if antigravityMode {
+		if task.observedModeSeq > beforeLegacySeq {
+			reported = task.observedMode
+		} else if reported != "" {
+			task.sessionOpts.mergeConfigOptions(answer.ConfigOptions)
+		}
+		if reported == "" {
+			return "Antigravity did not confirm the requested mode."
+		}
+	}
 	if problem := verifyHandoffSelectApplied(label, kindSingular, targetID, reported, spec); problem != "" {
 		return problem
 	}
-	s.mu.Lock()
 	task.sessionOpts.setSelectCurrent(spec.optionID, cmp.Or(reported, targetID))
-	s.mu.Unlock()
 	return ""
 }
 
@@ -1304,6 +1419,7 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 		stopped := task.stopRequested
 		liveOpts := task.sessionOpts.clone()
 		beforeConfigSeq := task.observedConfigSeq
+		allowedPolicy := task.effectivePermissionPolicyLocked()
 		s.mu.Unlock()
 		if stopped {
 			return "It was stopped before it started."
@@ -1312,11 +1428,65 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 		if len(liveOpts.configOptions) == 0 {
 			switch v := val.(type) {
 			case bool:
+				requestedPolicy := ""
+				if isHandoffPermissionConfigID(key) {
+					temp := handoffConfigOption{
+						id:          key,
+						kind:        "boolean",
+						currentBool: v,
+						hasBool:     true,
+					}
+					requestedPolicy = classifyHandoffPermissionOptionValue(task.agent.ProviderID, temp, v)
+					if handoffConfigOptionValueExceedsPolicy(task.agent.ProviderID, temp, v, allowedPolicy) {
+						return fmt.Sprintf("Cannot set %s config option %q to %t because it exceeds the task's permission policy.",
+							label, handoffClip(key, handoffMaxModelLabelClip), v)
+					}
+				}
+				if recorded := recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy); recorded != "" {
+					s.mu.Lock()
+					task.recordAppliedPermissionPolicyLocked(recorded)
+					s.mu.Unlock()
+				}
 				if problem := s.applyHandoffBoolConfigOption(ctx, task, child, label, session,
 					handoffConfigOption{id: key, kind: "boolean"}, v, beforeConfigSeq); problem != "" {
 					return problem
 				}
 			case string:
+				requestedPolicy := ""
+				if strings.EqualFold(key, "mode") {
+					if handoffModeValueExceedsPolicy(task.agent.ProviderID, handoffSelectSpec{optionID: key}, v, allowedPolicy) {
+						return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
+							label, handoffClip(key, handoffMaxModelLabelClip), handoffClip(v, handoffMaxModelLabelClip))
+					}
+					requestedPolicy = classifyHandoffPermissionModeValue(task.agent.ProviderID, handoffSelectSpec{optionID: key}, v)
+					if requestedPolicy == "" {
+						requestedPolicy = classifyHandoffPermissionChoice(v, "", false, true)
+					}
+				} else if isHandoffPermissionConfigID(key) {
+					requestedPolicy = classifyHandoffPermissionChoice(v, "", true, true)
+					if allowedPolicy == acpPermissionPolicyReadOnly {
+						if !isHandoffChoiceReadOnly(v, "", false) {
+							if acpPermissionPolicyRank(requestedPolicy) > acpPermissionPolicyRank(acpPermissionPolicyAsk) {
+								return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
+									label, handoffClip(key, handoffMaxModelLabelClip), handoffClip(v, handoffMaxModelLabelClip))
+							}
+						}
+					} else {
+						if acpPermissionPolicyRank(requestedPolicy) > acpPermissionPolicyRank(allowedPolicy) {
+							return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
+								label, handoffClip(key, handoffMaxModelLabelClip), handoffClip(v, handoffMaxModelLabelClip))
+						}
+					}
+				} else if allowedPolicy == acpPermissionPolicyReadOnly && strings.Contains(strings.ToLower(key), "sandbox") &&
+					!isHandoffChoiceReadOnly(v, "", false) {
+					return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
+						label, handoffClip(key, handoffMaxModelLabelClip), handoffClip(v, handoffMaxModelLabelClip))
+				}
+				if recorded := recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy); recorded != "" {
+					s.mu.Lock()
+					task.recordAppliedPermissionPolicyLocked(recorded)
+					s.mu.Unlock()
+				}
 				if problem := s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
 					fmt.Sprintf("config option %q", key), handoffSelectSpec{optionID: key}, v, beforeConfigSeq, 0); problem != "" {
 					return problem
@@ -1347,8 +1517,18 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 			if !ok {
 				return fmt.Sprintf("%s config option %q expects a boolean value.", label, opt.id)
 			}
+			requestedPolicy := classifyHandoffPermissionOptionValue(task.agent.ProviderID, *opt, bVal)
+			if handoffConfigOptionValueExceedsPolicy(task.agent.ProviderID, *opt, bVal, allowedPolicy) {
+				return fmt.Sprintf("Cannot set %s config option %q to %t because it exceeds the task's permission policy.",
+					label, handoffClip(opt.id, handoffMaxModelLabelClip), bVal)
+			}
 			if opt.hasBool && opt.currentBool == bVal {
 				continue
+			}
+			if recorded := recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy); recorded != "" {
+				s.mu.Lock()
+				task.recordAppliedPermissionPolicyLocked(recorded)
+				s.mu.Unlock()
 			}
 			if problem := s.applyHandoffBoolConfigOption(ctx, task, child, label, session, *opt, bVal, beforeConfigSeq); problem != "" {
 				return problem
@@ -1373,8 +1553,18 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 			if problem != "" {
 				return problem
 			}
+			requestedPolicy := classifyHandoffPermissionOptionValue(task.agent.ProviderID, *opt, targetID)
+			if handoffConfigOptionValueExceedsPolicy(task.agent.ProviderID, *opt, targetID, allowedPolicy) {
+				return fmt.Sprintf("Cannot set %s config option %q to %q because it exceeds the task's permission policy.",
+					label, handoffClip(opt.id, handoffMaxModelLabelClip), handoffClip(targetID, handoffMaxModelLabelClip))
+			}
 			if targetID == spec.current {
 				continue
+			}
+			if recorded := recordedHandoffAppliedPolicy(requestedPolicy, allowedPolicy); recorded != "" {
+				s.mu.Lock()
+				task.recordAppliedPermissionPolicyLocked(recorded)
+				s.mu.Unlock()
 			}
 			if problem := s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
 				fmt.Sprintf("config option %q", opt.id), spec, targetID, beforeConfigSeq, 0); problem != "" {
@@ -1382,6 +1572,227 @@ func (s *handoffBridgeState) applyHandoffGenericConfigOptions(
 			}
 		}
 	}
+	return ""
+}
+
+// applyHandoffInheritedPermissions aligns the child agent's advertised
+// permission config options and permission-bearing mode with the task's
+// inherited permission policy, skipping any option or mode explicitly selected
+// by the caller. Downgrading a permissive agent default fails closed;
+// best-effort upgrades tolerate agent RPC rejections because bridge-level
+// approval still applies.
+func (s *handoffBridgeState) applyHandoffInheritedPermissions(
+	ctx context.Context,
+	task *handoffTask,
+	child *acpBridge,
+	label string,
+	session string,
+	isV2 bool,
+	opts handoffTurnOptions,
+) string {
+	s.mu.Lock()
+	liveOpts := task.sessionOpts.clone()
+	targetPolicy := task.effectivePermissionPolicyLocked()
+	s.mu.Unlock()
+
+	explicitConfigIDs := map[string]bool{}
+	for key := range opts.configOptions {
+		if opt, _ := liveOpts.findConfigOption(key); opt != nil {
+			explicitConfigIDs[opt.id] = true
+		} else {
+			explicitConfigIDs[key] = true
+		}
+	}
+	explicitMode := opts.mode != ""
+
+	targetRank := acpPermissionPolicyRank(targetPolicy)
+	const maxReconcilePasses = 4
+	for pass := 0; pass < maxReconcilePasses; pass++ {
+		s.mu.Lock()
+		passOpts := task.sessionOpts.clone()
+		s.mu.Unlock()
+		optionIDs := make([]string, 0, len(passOpts.configOptions))
+		for _, opt := range passOpts.configOptions {
+			optionIDs = append(optionIDs, opt.id)
+		}
+
+		changed := false
+		for _, optID := range optionIDs {
+			s.mu.Lock()
+			optPtr, _ := task.sessionOpts.findConfigOption(optID)
+			var opt handoffConfigOption
+			found := optPtr != nil
+			if found {
+				opt = *optPtr
+			}
+			stopped := task.stopRequested
+			beforeConfigSeq := task.observedConfigSeq
+			currentAllowed := task.effectivePermissionPolicyLocked()
+			s.mu.Unlock()
+			if !found {
+				continue
+			}
+			if stopped {
+				return "It was stopped before it started."
+			}
+			if acpPermissionPolicyRank(currentAllowed) < targetRank {
+				return "Permission settings changed while configuring the agent."
+			}
+			currentPolicy := inferHandoffPermissionPolicyFromOption(task.agent.ProviderID, opt)
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank ||
+				antigravityOptionExceedsPolicy(task.agent.ProviderID, opt, opt.currentStr, targetPolicy)
+			if pass > 0 && !isDowngrade {
+				continue
+			}
+			if !isDowngrade {
+				if explicitConfigIDs[opt.id] {
+					continue
+				}
+				if explicitMode && isHandoffModeSelectOption(opt) {
+					continue
+				}
+			}
+			desired, ok := selectHandoffPermissionOptionValue(opt, targetPolicy)
+			if !ok {
+				if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, isHandoffPermissionConfigOption(opt)) {
+					return fmt.Sprintf("%s config option %q starts in a broader permission tier and offers no restrictive fallback.",
+						label, handoffClip(opt.id, handoffMaxModelLabelClip))
+				}
+				continue
+			}
+			if handoffConfigOptionMatchesValue(opt, desired) {
+				continue
+			}
+			if ctx.Err() != nil {
+				return handoffOptionSwitchProblem(label, opt.id, fmt.Sprintf("%v", desired), ctx.Err())
+			}
+
+			appliedPolicy := classifyHandoffPermissionOptionValue(task.agent.ProviderID, opt, desired)
+			recordedPolicy := appliedPolicy
+			if isDowngrade && acpPermissionPolicyRank(recordedPolicy) > targetRank {
+				recordedPolicy = targetPolicy
+			}
+
+			var problem string
+			switch opt.kind {
+			case "boolean":
+				bVal := desired.(bool)
+				if recordedPolicy != "" {
+					s.mu.Lock()
+					task.recordAppliedPermissionPolicyLocked(recordedPolicy)
+					s.mu.Unlock()
+				}
+				problem = s.applyHandoffBoolConfigOption(ctx, task, child, label, session, opt, bVal, beforeConfigSeq)
+			case "select":
+				sVal := desired.(string)
+				if recordedPolicy != "" {
+					s.mu.Lock()
+					task.recordAppliedPermissionPolicyLocked(recordedPolicy)
+					s.mu.Unlock()
+				}
+				spec := handoffSelectSpec{
+					optionID: opt.id,
+					current:  opt.currentStr,
+					options:  opt.options,
+				}
+				kind := fmt.Sprintf("config option %q", opt.id)
+				if isHandoffModeSelectOption(opt) {
+					kind = "mode"
+				}
+				problem = s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
+					kind, spec, sVal, beforeConfigSeq, 0)
+			}
+			if problem != "" {
+				if isDowngrade || ctx.Err() != nil {
+					return problem
+				}
+				s.mu.Lock()
+				stopped = task.stopRequested
+				s.mu.Unlock()
+				if stopped {
+					return "It was stopped before it started."
+				}
+				continue
+			}
+			changed = true
+		}
+
+		s.mu.Lock()
+		modeSpec := task.sessionOpts.modeSpec()
+		stopped := task.stopRequested
+		beforeModeSeq := task.observedModeSeq
+		currentAllowed := task.effectivePermissionPolicyLocked()
+		s.mu.Unlock()
+		if stopped {
+			return "It was stopped before it started."
+		}
+		if acpPermissionPolicyRank(currentAllowed) < targetRank {
+			return "Permission settings changed while configuring the agent."
+		}
+		if modeSpec.optionID == "" && modeSpec.hasLegacy {
+			currentPolicy := inferHandoffPermissionPolicyFromModeSpec(task.agent.ProviderID, modeSpec)
+			isDowngrade := targetPolicy == acpPermissionPolicyReadOnly || acpPermissionPolicyRank(currentPolicy) > targetRank ||
+				antigravityAutoExceedsPolicy(task.agent.ProviderID, modeSpec.current, targetPolicy)
+			if (pass == 0 || isDowngrade) && (!explicitMode || isDowngrade) {
+				desiredMode, ok := selectHandoffPermissionModeValue(modeSpec, targetPolicy)
+				if !ok {
+					if acpPermissionPolicyCannotRemainUnchanged(currentPolicy, targetPolicy, false) {
+						return fmt.Sprintf("%s mode %q starts in a broader permission tier and offers no restrictive fallback.",
+							label, handoffClip(modeSpec.current, handoffMaxModelLabelClip))
+					}
+				} else if desiredMode != modeSpec.current {
+					if ctx.Err() != nil {
+						return handoffOptionSwitchProblem(label, "mode", desiredMode, ctx.Err())
+					}
+					appliedPolicy := classifyHandoffPermissionModeValue(task.agent.ProviderID, modeSpec, desiredMode)
+					recordedPolicy := appliedPolicy
+					if isDowngrade && acpPermissionPolicyRank(recordedPolicy) > targetRank {
+						recordedPolicy = targetPolicy
+					}
+					if recordedPolicy != "" {
+						s.mu.Lock()
+						task.recordAppliedPermissionPolicyLocked(recordedPolicy)
+						s.mu.Unlock()
+					}
+					if problem := s.applyHandoffLegacyModeDirect(ctx, task, child, label, session, isV2, modeSpec, desiredMode, beforeModeSeq); problem != "" {
+						if isDowngrade || ctx.Err() != nil {
+							return problem
+						}
+						s.mu.Lock()
+						stopped = task.stopRequested
+						s.mu.Unlock()
+						if stopped {
+							return "It was stopped before it started."
+						}
+					} else {
+						changed = true
+					}
+				}
+			}
+		}
+
+		if !changed {
+			break
+		}
+	}
+
+	s.mu.Lock()
+	finalOpts := task.sessionOpts.clone()
+	if acpPermissionPolicyRank(task.effectivePermissionPolicyLocked()) < targetRank {
+		s.mu.Unlock()
+		return "Permission settings changed while configuring the agent."
+	}
+	if problem := validateHandoffSessionOptionsForPolicy(task.agent.ProviderID, label, finalOpts, targetPolicy); problem != "" {
+		s.mu.Unlock()
+		return problem
+	}
+	// An agent already in Auto needs no switch RPC, but still requires
+	// full approval from the parent for the lifetime of this task.
+	if isAntigravityAuto(task.agent.ProviderID, finalOpts.modeSpec().current) {
+		task.recordAppliedPermissionPolicyLocked(acpPermissionPolicyYolo)
+	}
+	task.appliedProviderPolicy = targetPolicy
+	s.mu.Unlock()
 	return ""
 }
 
