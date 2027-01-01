@@ -5,10 +5,13 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/sftp/sftp_packet.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/sftp_html_preview_server.dart';
 
+import '../../helpers/distant_sftp.dart';
 import '../../helpers/in_memory_sftp.dart';
+import '../../helpers/slow_sftp_server.dart';
 
 class _StalledSftp extends InMemorySftpClient {
   final resume = Completer<void>();
@@ -487,6 +490,57 @@ c{background:url('/three.png'),url('/four.png'),url(/five.png)}
     expect((await fetch(preview.entry)).bytes, atLimit);
     expect(closed, [page, page]);
   });
+
+  test('a small asset takes one data read and one end check', () async {
+    final link = SlowSftpServer(
+      DistantSftpClient(sftp),
+      bytesPerSecond: 1000000,
+    );
+    addTearDown(() => link.client.close().ignore());
+    var reads = 0;
+    link.forgets = (type) {
+      if (type == SftpReadPacket.packetType) reads++;
+      return false;
+    };
+    final preview = await SftpHtmlPreviewServer.start(
+      sftp: link.client,
+      remotePath: page,
+      maxBytes: 8 * 1024 * 1024,
+    );
+    addTearDown(preview.close);
+
+    final logo = await fetch(preview.entry.resolve('logo.png'));
+    expect(logo.status, 200);
+    expect(logo.bytes, [0, 1, 255]);
+    expect(reads, 2);
+  });
+
+  for (final size in [1, 100, 101]) {
+    test('a file reported as 3 bytes changes to size $size', () async {
+      final changing = _StalledSftp()
+        ..stallAtOpen = true
+        ..writeFile(page, [1, 2, 3]);
+      final preview = await SftpHtmlPreviewServer.start(
+        sftp: changing,
+        remotePath: page,
+        maxBytes: 100,
+      );
+      addTearDown(preview.close);
+      final pending = fetch(preview.entry);
+      await changing.waitingAtOpen.future;
+      final actual = List.generate(size, (i) => 65 + i % 26);
+      changing.writeFile(page, actual);
+      changing.resume.complete();
+
+      final result = await pending;
+      if (size > 100) {
+        expect(result.status, 413);
+      } else {
+        expect(result.status, 200);
+        expect(result.bytes, actual);
+      }
+    });
+  }
 
   test('enforces size before and after reading and closes handles', () async {
     final closed = <String>[];
