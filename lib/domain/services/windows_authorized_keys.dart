@@ -18,14 +18,14 @@ function result($status) {
 
 # Use the effective Match rules when sshd can read its configuration and
 # host keys. Ordinary users usually cannot, so fall back to Windows defaults.
-function configuredKeysFile {
+function configuredKeysFile($account) {
   $sshd = Join-Path ([Environment]::SystemDirectory) 'OpenSSH\sshd.exe'
   $peer = $env:SSH_CONNECTION -split ' '
   if ($peer.Count -eq 4 -and [IO.File]::Exists($sshd)) {
-    $user = $env:USERNAME
-    if ($env:USERDOMAIN -and $env:USERDOMAIN -ne $env:COMPUTERNAME) {
-      $user = "$env:USERDOMAIN\$user"
-    }
+    # USERDOMAIN can describe the launching environment rather than the
+    # logged-in account. Match local users by name and keep domain prefixes.
+    $domain, $name = $account.Split('\', 2)
+    $user = if ($domain -eq [Environment]::MachineName) { $name } else { $account }
     $match = "user=$($user.ToLowerInvariant()),addr=$($peer[0]),host=$($peer[0]),laddr=$($peer[2]),lport=$($peer[3])"
     $settings = try { & $sshd -T -C $match 2>$null } catch { $null }
     if ($settings -and $LASTEXITCODE -eq 0) {
@@ -34,8 +34,8 @@ function configuredKeysFile {
   }
 }
 
-function keyScope($admin) {
-  $configured = configuredKeysFile
+function keyScope($admin, $account) {
+  $configured = configuredKeysFile $account
   if ($configured) {
     $path = $configured -replace '\\', '/'
     if ($path -eq '.ssh/authorized_keys' -or $path -eq '%h/.ssh/authorized_keys') { return 'user' }
@@ -57,7 +57,7 @@ try {
   $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
   $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
   $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole($admins)
-  $shared = (keyScope $admin) -eq 'shared'
+  $shared = (keyScope $admin $identity.Name) -eq 'shared'
   if ($shared -and !$confirmed) { result confirm_administrators }
   if ($shared -ne $confirmed) { result custom_file }
   if ($shared) {

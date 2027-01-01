@@ -760,7 +760,7 @@ ${buildAuthorizedKeyInstallScript(keyLine)}
             );
         if (configuredFile != null) {
           script = script.replaceFirst(
-            r'$configured = configuredKeysFile',
+            r'$configured = configuredKeysFile $account',
             '\$configured = ${powerShellSingleQuote(configuredFile)}',
           );
         }
