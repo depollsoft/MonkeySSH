@@ -57,11 +57,6 @@ class _Sessions extends ActiveSessionsNotifier {
       session.connectionId: SshConnectionState.connected,
   };
 
-  void addSession(SshSession session) {
-    sessions.add(session);
-    state = {...state, session.connectionId: SshConnectionState.connected};
-  }
-
   @override
   ConnectionAttemptStatus? getConnectionAttempt(int hostId) => null;
 
@@ -90,6 +85,11 @@ class _Sessions extends ActiveSessionsNotifier {
       remoteMuxBackend: session.remoteMuxBackend,
       remoteMuxSessionName: session.remoteMuxSessionName,
     );
+  }
+
+  void addSession(SshSession session) {
+    sessions.add(session);
+    state = {...state, session.connectionId: SshConnectionState.connected};
   }
 
   @override
