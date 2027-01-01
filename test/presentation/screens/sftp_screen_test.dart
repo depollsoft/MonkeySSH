@@ -929,6 +929,69 @@ void main() {
       );
     });
 
+    for (final delayLookup in [false, true]) {
+      testWidgets('a newer document link wins during a Markdown '
+          '${delayLookup ? 'lookup' : 'read'}', (tester) async {
+        const guide = '/home/demo/docs/guide.md';
+        final host = await _pumpMarkdownBrowser(
+          tester,
+          readme: '[Guide](docs/guide.md) and [Notes](notes.txt)',
+        );
+        await _openReadme(tester);
+        final lookup = Completer<SftpFileAttrs>();
+        final markdown = Completer<Uint8List>();
+        final notes = Completer<Uint8List>();
+        final page = slowFile(markdown);
+        final file = slowFile(notes);
+        if (delayLookup) {
+          when(() => host.sftp.stat(guide)).thenAnswer((_) => lookup.future);
+        }
+        when(() => host.sftp.open(guide)).thenAnswer((_) async => page);
+        when(() => host.sftp.open(path)).thenAnswer((_) async => file);
+
+        await tester.tapOnText(find.textRange.ofSubstring('Guide'));
+        await tester.pump();
+        await tester.tapOnText(find.textRange.ofSubstring('Notes'));
+        await tester.pump();
+        verify(() => host.sftp.open(path)).called(1);
+        if (delayLookup) {
+          lookup.complete(_fileAttrs(size: 30));
+          await tester.pump();
+          verifyNever(() => host.sftp.open(guide));
+        } else {
+          markdown.complete(utf8.encode('x' * (1024 * 1024 + 1)));
+          await tester.pump();
+          verify(() => host.sftp.open(guide)).called(1);
+        }
+        verifyNever(file.close);
+        notes.complete(utf8.encode('new'));
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<RemoteTextEditorScreen>(editors).fileName,
+          'notes.txt',
+        );
+      });
+    }
+
+    testWidgets('closing the document retires a pending link lookup', (
+      tester,
+    ) async {
+      const guide = '/home/demo/docs/guide.md';
+      final host = await _pumpMarkdownBrowser(tester);
+      await _openReadme(tester);
+      final lookup = Completer<SftpFileAttrs>();
+      when(() => host.sftp.stat(guide)).thenAnswer((_) => lookup.future);
+      await tester.tapOnText(find.textRange.ofSubstring('the guide'));
+      await tester.pump();
+      verify(() => host.sftp.stat(guide)).called(1);
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(seconds: 1));
+      lookup.complete(_fileAttrs(size: 30));
+      await tester.pumpAndSettle();
+      verifyNever(() => host.sftp.open(guide));
+      expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
+    });
+
     testWidgets('a late read cannot cover a different editor', (tester) async {
       final host = await _pumpMarkdownBrowser(tester, extraFiles: 1);
       final bytes = Completer<Uint8List>();

@@ -14,6 +14,9 @@ class _MarkdownView {
   /// Whether it was closed or read again, so nobody waits for its images.
   bool gone = false;
 
+  /// Which tap came from this document, if any.
+  int? linkTap;
+
   /// The editor can hide the preview without closing the document.
   GlobalKey? previewKey;
 
@@ -34,7 +37,8 @@ extension _SftpScreenMarkdown on _SftpScreenState {
     _MarkdownView Function() view,
   ) => RemoteMarkdownDocumentActions(
     loadImage: (source) => _loadMarkdownImage(source, view()),
-    openRemotePath: _openMarkdownLink,
+    openRemotePath: (target, {required documentPath}) =>
+        _openMarkdownLink(target, documentPath: documentPath, source: view()),
     openImage: _openMarkdownImage,
     describeDirectory: _describeMarkdownDirectory,
   );
@@ -98,6 +102,18 @@ extension _SftpScreenMarkdown on _SftpScreenState {
     return utf8.decode(bytes, allowMalformed: true);
   }
 
+  /// A late link lookup or fallback to the editor must not take over from
+  /// a newer tap, even when both taps are in the same document.
+  bool Function() _markdownOpenGuard(SftpClient sftp) {
+    final tap = _entryTap;
+    final request = _directoryRequest;
+    return () =>
+        mounted &&
+        tap == _entryTap &&
+        request == _directoryRequest &&
+        identical(sftp, _sftp);
+  }
+
   /// Opens [file] rendered. A file reached through a link in another
   /// document opens as the next page, so Back returns to that document.
   Future<void> _openMarkdownFile(
@@ -108,14 +124,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
   }) async {
     final sftp = _sftp;
     if (sftp == null) return;
-    final tap = _entryTap;
-    final request = _directoryRequest;
-    // A late fallback to the editor would cancel the newer file's read.
-    bool current() =>
-        mounted &&
-        tap == _entryTap &&
-        request == _directoryRequest &&
-        identical(sftp, _sftp);
+    final current = _markdownOpenGuard(sftp);
 
     final folder = directory ?? _currentPath;
     final remotePath = joinRemotePath(folder, file.filename);
@@ -184,6 +193,8 @@ extension _SftpScreenMarkdown on _SftpScreenState {
   /// Stops loading images for [view], and forgets those that were loaded once
   /// no document or preview is left to show them.
   void _endMarkdownSession(_MarkdownView view) {
+    // On wide screens a sibling may already be opening as this page closes.
+    if (view.linkTap == _entryTap) _cancelPendingOpen();
     view.gone = true;
     _markdownSessionCount--;
     if (_markdownSessionCount <= 0) {
@@ -196,22 +207,29 @@ extension _SftpScreenMarkdown on _SftpScreenState {
   Future<void> _openMarkdownLink(
     MarkdownRemotePathTarget target, {
     required String documentPath,
+    required _MarkdownView source,
   }) async {
+    if (source.gone) return;
     final sftp = _sftp;
     if (sftp == null) {
       _showMessage('The SFTP session is closed. Reconnect and try again.');
       return;
     }
+    _cancelPendingOpen();
+    source.linkTap = _entryTap;
+    final current = _markdownOpenGuard(sftp);
     var remotePath = target.path;
     SftpFileAttrs? attrs;
     try {
       attrs = await _statOrNull(sftp, remotePath);
+      if (!current()) return;
       if (attrs == null && target.rootRelative) {
         final fromRoot = await _repositoryRootPath(
           sftp,
           target.path,
           documentPath: documentPath,
         );
+        if (!current()) return;
         if (fromRoot != null) {
           attrs = await _statOrNull(sftp, fromRoot);
           if (attrs != null) {
@@ -223,6 +241,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       if (error is! Exception && !isExpectedSshOperationError(error)) {
         rethrow;
       }
+      if (!current()) return;
       _showSftpFailureSnackBar(
         message: error is TimeoutException
             ? sftpTimeoutMessage('opening the link')
@@ -232,9 +251,7 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       );
       return;
     }
-    if (!mounted) {
-      return;
-    }
+    if (!current()) return;
     if (attrs == null) {
       final relative = path.posix.relative(
         target.path,
