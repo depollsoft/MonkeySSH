@@ -1813,7 +1813,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         !_batchRunning,
     onPopInvokedWithResult: (didPop, _) {
       if (didPop) {
-        _cancelImagePreview();
+        _cancelPendingOpen();
         return;
       }
       // Back walks folder history first, also while selecting or choosing
@@ -2359,6 +2359,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   void _handleFileTap(SftpName file, {String? directory}) {
     _clearHighlightedFile();
     _entryTap++;
+    if (_selectionActive || _movingFiles != null) _cancelImagePreview();
     // A batch selection takes the link itself. A file picker can open folders.
     if (file.attr.isSymbolicLink && (_isSelectionMode || !_selectionActive)) {
       unawaited(_openSymbolicLink(file, directory: directory ?? _currentPath));
@@ -2447,9 +2448,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
     }
 
-    // A late link lookup or image must not replace or cover the menu.
-    _entryTap++;
-    _cancelImagePreview();
+    _cancelPendingOpen();
     _clearHighlightedFile();
     final previewKind = resolveSftpPreviewKind(
       isDirectory: file.attr.isDirectory,
@@ -3793,6 +3792,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   bool _isPendingImage(String path) {
     final image = _pendingImage;
     return image != null && image.path == path && _isCurrentImage(image);
+  }
+
+  // A link lookup may still be waiting to start an image preview.
+  void _cancelPendingOpen() {
+    _entryTap++;
+    _cancelImagePreview();
   }
 
   void _cancelImagePreview() {

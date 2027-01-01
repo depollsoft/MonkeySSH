@@ -1759,20 +1759,68 @@ void main() {
         expect(find.text(picture), findsOneWidget);
       });
 
-      testWidgets('Back stops a read before the route finishes closing', (
-        tester,
+      Future<_MockSftpClient> openRoute(
+        WidgetTester tester,
+        SftpName entry,
       ) async {
         final sftp = _MockSftpClient();
         when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
         when(() => sftp.stat('/home/demo'))
             .thenAnswer((_) async => _directoryAttrs());
-        when(() => sftp.listdir('/home/demo'))
-            .thenAnswer((_) async => [_fileEntry('picture.png')]);
+        when(() => sftp.listdir('/home/demo')).thenAnswer((_) async => [entry]);
+        await _openFilesAt(tester, sftp, ValueNotifier('/home/demo'));
+        await tester.pumpAndSettle();
+        return sftp;
+      }
+
+      testWidgets('Back stops a link lookup from opening an image during pop', (
+        tester,
+      ) async {
+        final sftp = await openRoute(tester, _linkEntry('picture.png'));
+        final lookup = Completer<SftpFileAttrs>();
+        when(() => sftp.stat(picture)).thenAnswer((_) => lookup.future);
+        when(() => sftp.open(picture))
+            .thenAnswer((_) async => image(Future.value(_onePixelPngBytes)));
+        await tester.tap(find.text('picture.png'));
+        await tester.pump();
+        verify(() => sftp.stat(picture)).called(1);
+        await tester.binding.handlePopRoute();
+        lookup.complete(_fileEntry('picture.png').attr);
+        await tester.pumpAndSettle();
+        verifyNever(() => sftp.open(picture));
+        expect(find.text('Open Files'), findsOneWidget);
+        expect(find.text(picture), findsNothing);
+      });
+
+      testWidgets(
+        'starting selection from Folder options stops a pending image',
+        (tester) async {
+          final sftp = await showFiles(tester);
+          final bytes = Completer<Uint8List>();
+          final file = image(bytes.future);
+          when(() => sftp.open(picture)).thenAnswer((_) async => file);
+          await tester.tap(find.text('picture.png'));
+          await tester.pump();
+          await tester.tap(findTooltip('Folder options'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Select files'));
+          await tester.pumpAndSettle();
+          verify(file.close).called(1);
+          await tester.tap(find.text('other.png'));
+          bytes.complete(_onePixelPngBytes);
+          await tester.pumpAndSettle();
+          expect(find.text('1 file selected'), findsOneWidget);
+          expect(find.text(picture), findsNothing);
+        },
+      );
+
+      testWidgets('Back stops a read before the route finishes closing', (
+        tester,
+      ) async {
+        final sftp = await openRoute(tester, _fileEntry('picture.png'));
         final bytes = Completer<Uint8List>();
         final file = image(bytes.future);
         when(() => sftp.open(picture)).thenAnswer((_) async => file);
-        await _openFilesAt(tester, sftp, ValueNotifier('/home/demo'));
-        await tester.pumpAndSettle();
         await tester.tap(find.text('picture.png'));
         await tester.pump();
         await tester.binding.handlePopRoute();
