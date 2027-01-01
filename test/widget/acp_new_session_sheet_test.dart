@@ -197,6 +197,7 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
   ),
   SshSession? activeSession,
   List<AcpProvider>? providers,
+  List<Host>? hosts,
   AgentWorktreeLauncher? worktreeLauncher,
   bool useRouter = false,
   bool fromShare = false,
@@ -237,7 +238,9 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
         hostCliLaunchPreferencesServiceProvider.overrideWithValue(
           launchPreferencesService,
         ),
-        allHostsProvider.overrideWith((ref) => Stream.value(<Host>[_host()])),
+        allHostsProvider.overrideWith(
+          (ref) => Stream.value(hosts ?? <Host>[_host()]),
+        ),
         if (worktreeLauncher != null)
           agentWorktreeLauncherProvider.overrideWithValue(worktreeLauncher),
         acpProvidersProvider.overrideWith(
@@ -326,6 +329,84 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
 
 void main() {
   final key = fakeAcpKey();
+
+  testWidgets('closed host picker lays out one label and offers every host', (
+    tester,
+  ) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final longName = 'Long host name ' * 8;
+    final hosts = [
+      for (var id = 1; id <= 200; id++)
+        testHost(id: id, label: id == 181 ? longName : 'Host $id'),
+    ];
+    await _pumpAndLaunch(
+      tester,
+      FakeAcpSessionManager(),
+      hosts: hosts,
+      initialHostId: 180,
+      startSession: false,
+    );
+
+    final field = find.byType(DropdownButtonFormField<int>);
+    final button = find.byType(DropdownButton<int>);
+    final mounted = find.byType(DropdownMenuItem<int>, skipOffstage: false);
+    expect(mounted, findsOneWidget);
+    expect(find.text('Host 180'), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp('Host 180')), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp(longName)), findsNothing);
+    final size = tester.getSize(field);
+    expect(
+      tester
+          .widget<DropdownButton<int>>(button)
+          .items!
+          .map((item) => item.value),
+      hosts.map((host) => host.id),
+    );
+
+    await tester.tap(field);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(longName));
+    await tester.pumpAndSettle();
+    expect(find.text(longName), findsOneWidget);
+    expect(mounted, findsOneWidget);
+    expect(tester.widget<DropdownButton<int>>(button).value, 181);
+    expect(tester.getSize(field), size);
+    expect(find.bySemanticsLabel(RegExp(longName)), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp('Host 180')), findsNothing);
+  });
+
+  testWidgets('default host can be changed from the keyboard', (tester) async {
+    await _pumpAndLaunch(
+      tester,
+      FakeAcpSessionManager(),
+      hosts: [
+        testHost(),
+        testHost(id: 2, label: 'Beta'),
+      ],
+      initialHostId: null,
+      startSession: false,
+    );
+
+    expect(find.text('Alpha'), findsOneWidget);
+    final button = find.byType(DropdownButton<int>);
+    final input = find.descendant(
+      of: button,
+      matching: find.byType(InputDecorator),
+    );
+    Focus.of(tester.element(input)).requestFocus();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.text('Beta'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(tester.widget<DropdownButton<int>>(button).value, 2);
+    expect(find.text('Beta'), findsOneWidget);
+    expect(Focus.of(tester.element(input)).hasFocus, isTrue);
+  });
 
   group('host preset worktree and initial prompt', () {
     const preset = AgentLaunchPreset(
