@@ -489,9 +489,10 @@ void registerHomeProjectsCases() {
       expect(_shape(overview.open), {
         'gone': ['?'],
       });
-      // The host row already shows its own connection.
+      // Router's host row shows its own connection, while Linux keeps both
+      // its unassigned shell and its default host shortcut.
       expect(overview.connections.map((c) => c.id), [2]);
-      expect(overview.hosts.map((host) => host.id), [2]);
+      expect(overview.hosts.map((host) => host.id), [1, 2]);
     });
 
     test('pinned projects come first and hold their place', () {

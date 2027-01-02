@@ -117,7 +117,7 @@ ProjectOverview groupByProject({
       // when a search needs to look inside their windows.
       if (saved == null || saved.isNotEmpty) {
         loose.add(connection);
-        if (project == workspace) openDefaults.add(hostId);
+        if (project != null && project == workspace) openDefaults.add(hostId);
       } else if (includeDefaultWorkspaces && project != null) {
         loose.add(connection);
       }
