@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart' show immutable;
 
 import '../../data/database/database.dart';
 import '../../domain/models/host_project.dart';
+import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/tmux_state.dart';
 
 /// Projects of the same name match without case, so this names the group.
@@ -9,11 +10,14 @@ String projectKey(String name) => name.trim().toLowerCase();
 
 /// A live connection and the project or workspace it has open, when known.
 ///
+/// [backend] is the multiplexer backend that can resume [project], or null
+/// when the connection is a plain shell or attached to another backend.
 /// [agentWorkspace] is the one its host's coding agent starts in, if any.
 typedef ProjectConnection = ({
   int id,
   int hostId,
   String? project,
+  RemoteMuxBackend? backend,
   String? agentWorkspace,
 });
 
@@ -102,7 +106,7 @@ ProjectOverview groupByProject({
   final loose = <ProjectConnection>[];
   final openDefaults = <int>{};
   for (final connection in connections) {
-    final (:hostId, :project, id: _, agentWorkspace: _) = connection;
+    final (:hostId, :project, :backend, id: _, agentWorkspace: _) = connection;
     final host = hostById[hostId];
     final saved = savedByHost[hostId];
     final isSaved = saved?.any((entry) => entry.name == project) ?? false;
@@ -110,6 +114,7 @@ ProjectOverview groupByProject({
       structuredSessionName: host?.tmuxSessionName,
       autoConnectCommand: host?.autoConnectCommand,
     );
+    final hostBackend = host?.projectBackend;
     if (project == null ||
         !isSaved &&
             (project == workspace || project == connection.agentWorkspace)) {
@@ -117,7 +122,12 @@ ProjectOverview groupByProject({
       // when a search needs to look inside their windows.
       if (saved == null || saved.isNotEmpty) {
         loose.add(connection);
-        if (project != null && project == workspace) openDefaults.add(hostId);
+        if (project != null &&
+            project == workspace &&
+            hostBackend != null &&
+            backend == hostBackend) {
+          openDefaults.add(hostId);
+        }
       } else if (includeDefaultWorkspaces && project != null) {
         loose.add(connection);
       }
@@ -156,7 +166,8 @@ ProjectOverview groupByProject({
       );
     }
     // Hosts with projects have separate rows for live default connections.
-    // A detached shell or an agent in another workspace cannot open the default.
+    // A detached shell, incompatible backend or agent workspace cannot open
+    // the configured default.
     if (!openDefaults.contains(host.id)) shortcuts.add(host);
   }
   for (final MapEntry(:key, :value) in live.entries) {
