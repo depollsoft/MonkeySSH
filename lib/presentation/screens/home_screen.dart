@@ -1819,7 +1819,14 @@ class _HomeEndpoint extends StatelessWidget {
 }
 
 class _HostRow extends ConsumerWidget {
-  const _HostRow({required this.host, required this.reorderHandle, super.key});
+  const _HostRow({
+    required this.host,
+    required this.reorderHandle,
+    this.showProjects = true,
+    super.key,
+  });
+
+  final bool showProjects;
 
   final Host host;
   final Widget? reorderHandle;
@@ -1868,7 +1875,7 @@ class _HostRow extends ConsumerWidget {
       hostname: host.hostname,
       port: host.port,
     );
-    final status = projects.isNotEmpty && reorderHandle == null
+    final status = showProjects && projects.isNotEmpty && reorderHandle == null
         ? _HostProjects.watchStatus(
             ref,
             backend: host.projectBackend,
@@ -2014,7 +2021,8 @@ class _HostRow extends ConsumerWidget {
               open: status.open,
               count: status.count,
             )
-          else if (previewEntries.any((entry) => entry.hasPreview) &&
+          else if (projects.isEmpty &&
+              previewEntries.any((entry) => entry.hasPreview) &&
               reorderHandle == null) ...[
             const SizedBox(height: 8),
             Padding(

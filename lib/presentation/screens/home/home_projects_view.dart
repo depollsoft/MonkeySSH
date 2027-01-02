@@ -61,6 +61,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
               id: id,
               hostId: hostId,
               project: ref.watch(connectionWorkspaceProvider(id)),
+              backend: ref.watch(_connectionMuxBackendProvider(id)),
               agentWorkspace: ref
                   .watch(hostAgentBadgePreferencesProvider(hostId))
                   .asData
@@ -252,6 +253,7 @@ class _ProjectsViewState extends ConsumerState<_ProjectsView> {
                   key: ValueKey('project-host-${host.id}'),
                   host: host,
                   reorderHandle: null,
+                  showProjects: false,
                 ),
             ],
           ),
@@ -593,6 +595,19 @@ _ProjectRows _projectRows(
   }
   return (shells: shells, lists: lists.values.toList());
 }
+
+/// Multiplexer backend that [id] can resume, or null when it is a plain shell
+/// or attached to a different multiplexer than it was opened for.
+final _connectionMuxBackendProvider = Provider.autoDispose
+    .family<RemoteMuxBackend?, int>((ref, id) {
+      final assignment = ref.watch(connectionProjectProvider(id));
+      final attached = ref.watch(
+        activeConnectionProvider(id).select((c) => c?.remoteMuxBackend),
+      );
+      if (assignment == null) return attached;
+      if (attached != null && attached != assignment.backend) return null;
+      return assignment.backend;
+    });
 
 // Search can see a workspace before its row ever scrolls into view. Keep a
 // single subscription for the two readers, independent of the search text.
